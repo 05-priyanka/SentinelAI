@@ -32,6 +32,52 @@ db.exec(`
   )
 `)
 
+
+type OwaspCategory = { id: string; name: string; version: string } | null
+
+const OWASP_CWE_MAP: Record<string, string> = {
+  '22': 'A01:2021', '23': 'A01:2021', '35': 'A01:2021', '59': 'A01:2021',
+  '261': 'A02:2021', '310': 'A02:2021', '319': 'A02:2021', '326': 'A02:2021',
+  '327': 'A02:2021', '328': 'A02:2021', '330': 'A02:2021', '331': 'A02:2021',
+  '74': 'A03:2021', '77': 'A03:2021', '78': 'A03:2021', '79': 'A03:2021',
+  '89': 'A03:2021', '94': 'A03:2021', '917': 'A03:2021',
+  '16': 'A05:2021', '611': 'A05:2021', '614': 'A05:2021', '942': 'A05:2021',
+  '1104': 'A06:2021', '287': 'A07:2021', '306': 'A07:2021', '307': 'A07:2021',
+  '384': 'A07:2021', '522': 'A07:2021', '613': 'A07:2021',
+  '345': 'A08:2021', '353': 'A08:2021', '494': 'A08:2021', '502': 'A08:2021', '829': 'A08:2021',
+  '117': 'A09:2021', '223': 'A09:2021', '532': 'A09:2021', '778': 'A09:2021',
+  '918': 'A10:2021',
+}
+const OWASP_NAMES: Record<string, string> = {
+  'A01:2021': 'Broken Access Control', 'A02:2021': 'Cryptographic Failures',
+  'A03:2021': 'Injection', 'A04:2021': 'Insecure Design',
+  'A05:2021': 'Security Misconfiguration', 'A06:2021': 'Vulnerable and Outdated Components',
+  'A07:2021': 'Identification and Authentication Failures',
+  'A08:2021': 'Software and Data Integrity Failures',
+  'A09:2021': 'Security Logging and Monitoring Failures',
+  'A10:2021': 'Server-Side Request Forgery (SSRF)',
+}
+function classifyOwasp(metadata: Record<string, unknown>): OwaspCategory {
+  const raw = metadata.owasp
+  const values = (Array.isArray(raw) ? raw : raw == null ? [] : [raw])
+    .filter((value): value is string => typeof value === 'string')
+  for (const value of values) {
+    const match = value.match(/A0[1-9]|A10(?::2021)?/i)
+    if (match) {
+      const id = `${match[0].toUpperCase().replace(/(?=A10$)/, '')}${match[0].includes(':') ? '' : ':2021'}`
+      if (OWASP_NAMES[id]) return { id, name: OWASP_NAMES[id], version: '2021' }
+    }
+  }
+  const cweValues = Array.isArray(metadata.cwe) ? metadata.cwe : metadata.cwe == null ? [] : [metadata.cwe]
+  for (const value of cweValues) {
+    if (typeof value !== 'string') continue
+    const match = value.match(/CWE[-:]?(\d+)/i)
+    const id = match ? OWASP_CWE_MAP[match[1]] : undefined
+    if (id) return { id, name: OWASP_NAMES[id], version: '2021' }
+  }
+  return null
+}
+
 type SourceLine = { line: number; text: string }
 type Finding = {
   ruleId: string
@@ -40,6 +86,7 @@ type Finding = {
   message: string
   severity: string
   metadata: Record<string, unknown>
+  owaspCategory?: OwaspCategory
   sourceCode: SourceLine[]
 }
 
@@ -351,6 +398,7 @@ app.post('/api/scan', async (req, res) => {
         message: finding.extra.message,
         severity: finding.extra.severity || 'INFO',
         metadata: finding.extra.metadata || {},
+        owaspCategory: classifyOwasp(finding.extra.metadata || {}),
         sourceCode: await getSourceExcerpt(
           repositoryDirectory,
           finding.path,

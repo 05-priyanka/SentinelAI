@@ -3,6 +3,12 @@ import './App.css'
 
 type Severity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Info'
 
+type OwaspCategory = {
+  id: string
+  name: string
+  version: string
+} | null
+
 type Finding = {
   ruleId: string
   file: string
@@ -10,6 +16,7 @@ type Finding = {
   message: string
   severity: Severity
   metadata?: Record<string, unknown>
+  owaspCategory?: OwaspCategory
   sourceCode?: Array<{ line: number; text: string }>
 }
 
@@ -20,6 +27,7 @@ type ApiFinding = {
   message: string
   severity?: string
   metadata?: Record<string, unknown>
+  owaspCategory?: OwaspCategory
   sourceCode?: Array<{ line: number; text: string }>
 }
 
@@ -47,6 +55,42 @@ type ScanHistoryItem = {
   severityCounts: Record<string, number>
 }
 
+const OWASP_TOP_10_ORDER = [
+  'A01:2021',
+  'A02:2021',
+  'A03:2021',
+  'A04:2021',
+  'A05:2021',
+  'A06:2021',
+  'A07:2021',
+  'A08:2021',
+  'A09:2021',
+  'A10:2021',
+] as const
+
+const OWASP_TOP_10_NAMES: Record<string, string> = {
+  'A01:2021': 'Broken Access Control',
+  'A02:2021': 'Cryptographic Failures',
+  'A03:2021': 'Injection',
+  'A04:2021': 'Insecure Design',
+  'A05:2021': 'Security Misconfiguration',
+  'A06:2021': 'Vulnerable and Outdated Components',
+  'A07:2021': 'Identification and Authentication Failures',
+  'A08:2021': 'Software and Data Integrity Failures',
+  'A09:2021': 'Security Logging and Monitoring Failures',
+  'A10:2021': 'Server-Side Request Forgery (SSRF)',
+}
+
+function getOwaspBadgeLabel(owasp?: OwaspCategory): string {
+  if (!owasp || !owasp.id) return 'Unmapped OWASP'
+  return owasp.name ? `${owasp.id} · ${owasp.name}` : owasp.id
+}
+
+function getOwaspFilterKey(owasp?: OwaspCategory): string {
+  if (!owasp || !owasp.id) return 'UNMAPPED'
+  return owasp.id
+}
+
 function normalizeSeverity(severity?: string): Severity {
   switch (severity?.toUpperCase()) {
     case 'CRITICAL':
@@ -63,7 +107,6 @@ function normalizeSeverity(severity?: string): Severity {
       return 'Info'
   }
 }
-
 
 type RemediationPlan = {
   title: string
@@ -249,6 +292,7 @@ function App() {
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
   const [severityFilter, setSeverityFilter] = useState<'All' | Severity>('All')
+  const [owaspFilter, setOwaspFilter] = useState<string>('All')
   const [sortOrder, setSortOrder] = useState<
     'severity-desc' | 'severity-asc' | 'file-asc' | 'file-desc' | 'line-asc'
   >('severity-desc')
@@ -313,6 +357,7 @@ function App() {
         message: finding.message,
         severity: normalizeSeverity(finding.severity),
         metadata: finding.metadata || {},
+        owaspCategory: finding.owaspCategory ?? null,
         sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
       }))
 
@@ -326,6 +371,7 @@ function App() {
       setSelectedFinding(null)
       setSearchTerm('')
       setSeverityFilter('All')
+      setOwaspFilter('All')
       setSortOrder('severity-desc')
       setScanMessage('Previous scan results loaded from history.')
       setScanError('')
@@ -380,6 +426,7 @@ function App() {
     setHasScanned(false)
     setFindings([])
     setSelectedFinding(null)
+    setOwaspFilter('All')
     setScannedRepository('')
 
     try {
@@ -414,6 +461,7 @@ function App() {
         message: finding.message,
         severity: normalizeSeverity(finding.severity),
         metadata: finding.metadata || {},
+        owaspCategory: finding.owaspCategory ?? null,
         sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
       }))
 
@@ -438,6 +486,19 @@ function App() {
     (finding) => finding.severity === 'Critical',
   ).length
 
+  const owaspSummary = OWASP_TOP_10_ORDER.map((id) => {
+    const matching = findings.filter((finding) => finding.owaspCategory?.id === id)
+    return {
+      key: id,
+      id,
+      name: OWASP_TOP_10_NAMES[id],
+      label: `${id} · ${OWASP_TOP_10_NAMES[id]}`,
+      count: matching.length,
+    }
+  }).filter((item) => item.count > 0)
+
+  const unmappedOwaspCount = findings.filter((finding) => !finding.owaspCategory?.id).length
+
   const severityRank: Record<Severity, number> = {
     Critical: 5,
     High: 4,
@@ -450,12 +511,16 @@ function App() {
     .filter((finding) => {
       const query = searchTerm.trim().toLowerCase()
       const metadata = finding.metadata || {}
+      const owaspText = finding.owaspCategory
+        ? `${finding.owaspCategory.id} ${finding.owaspCategory.name}`
+        : 'unmapped owasp'
       const searchableMetadata = [
+        owaspText,
         metadata.cwe,
         metadata.category,
         metadata.technology,
       ]
-        .flatMap((value) => Array.isArray(value) ? value : [value])
+        .flatMap((value) => (Array.isArray(value) ? value : [value]))
         .filter((value) => typeof value === 'string' || typeof value === 'number')
         .join(' ')
         .toLowerCase()
@@ -470,7 +535,10 @@ function App() {
       const matchesSeverity =
         severityFilter === 'All' || finding.severity === severityFilter
 
-      return matchesSearch && matchesSeverity
+      const matchesOwasp =
+        owaspFilter === 'All' || getOwaspFilterKey(finding.owaspCategory) === owaspFilter
+
+      return matchesSearch && matchesSeverity && matchesOwasp
     })
     .sort((a, b) => {
       switch (sortOrder) {
@@ -530,12 +598,26 @@ function App() {
       ['Repository', scannedRepository],
       ['Scan time', lastScan || ''],
       [],
-      ['Severity', 'Rule ID', 'File', 'Line', 'Message', 'CWE', 'Category', 'Technology', 'Suggested fix'],
+      [
+        'Severity',
+        'Rule ID',
+        'OWASP Top 10 Category',
+        'OWASP Top 10 Name',
+        'File',
+        'Line',
+        'Message',
+        'CWE',
+        'Category',
+        'Technology',
+        'Suggested fix',
+      ],
       ...findings.map((finding) => {
         const guidance = getRemediationGuidance(finding)
         return [
           finding.severity,
           finding.ruleId,
+          finding.owaspCategory?.id ?? 'Unmapped',
+          finding.owaspCategory?.name ?? '',
           finding.file,
           finding.line,
           finding.message,
@@ -549,8 +631,8 @@ function App() {
 
     const csv = rows
       .map((row) => row.map(csvCell).join(','))
-      .join('\\r\\n')
-    const blob = new Blob(['\\uFEFF', csv], { type: 'text/csv;charset=utf-8;' })
+      .join('\r\n')
+    const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -570,6 +652,16 @@ function App() {
         count: findings.filter((finding) => finding.severity === severity).length,
       }))
 
+    const owaspReportRows = [
+      ...OWASP_TOP_10_ORDER.map((id) => ({
+        category: `${id} — ${OWASP_TOP_10_NAMES[id]}`,
+        count: findings.filter((finding) => finding.owaspCategory?.id === id).length,
+      })).filter((item) => item.count > 0),
+      ...(unmappedOwaspCount > 0
+        ? [{ category: 'Unmapped OWASP Top 10:2021', count: unmappedOwaspCount }]
+        : []),
+    ]
+
     const findingSections = findings.length
       ? findings.map((finding, index) => {
           const plan = getRemediationPlan(finding)
@@ -586,6 +678,7 @@ function App() {
             : '<p class="muted">Source excerpt was not provided by the scanner for this finding.</p>'
 
           const metadataRows: Array<[string, unknown]> = [
+            ['OWASP Top 10:2021', getOwaspBadgeLabel(finding.owaspCategory)],
             ['CWE', guidance.cwe],
             ['Category', guidance.category],
             ['Technology', guidance.technology],
@@ -609,7 +702,10 @@ function App() {
             <section class="finding-detail ${index > 0 ? 'new-page' : ''}">
               <div class="detail-topline">
                 <span class="section-kicker">FINDING ${String(index + 1).padStart(2, '0')} / ${String(findings.length).padStart(2, '0')}</span>
-                <span class="severity severity-${finding.severity.toLowerCase()}">${escapeReportText(finding.severity)} severity</span>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <span class="severity" style="background:#eef2ff;border-color:#c7d2fe;color:#3730a3">${escapeReportText(getOwaspBadgeLabel(finding.owaspCategory))}</span>
+                  <span class="severity severity-${finding.severity.toLowerCase()}">${escapeReportText(finding.severity)} severity</span>
+                </div>
               </div>
               <h2>${escapeReportText(finding.ruleId)}</h2>
               <p class="finding-description">${escapeReportText(finding.message)}</p>
@@ -734,7 +830,7 @@ function App() {
           .finding-description { font-size: 13px; color: #334155; }
           .location-card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 11px 13px; margin: 18px 0 12px; }
           .location-card code { font-size: 11px; overflow-wrap: anywhere; }
-          .metadata-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0 22px; }
+          .metadata-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 22px; }
           .meta-item { border: 1px solid var(--line); border-radius: 8px; padding: 10px; min-width: 0; }
           .meta-item strong { font-size: 11px; overflow-wrap: anywhere; }
           .report-section { margin-top: 24px; }
@@ -806,6 +902,14 @@ function App() {
             <thead><tr><th>Severity</th><th>Findings</th></tr></thead>
             <tbody>${severityCounts.map((item) => `<tr><td>${item.severity}</td><td>${item.count}</td></tr>`).join('')}</tbody>
           </table>
+
+          ${owaspReportRows.length > 0 ? `
+            <h2>OWASP Top 10:2021 distribution</h2>
+            <table class="severity-table">
+              <thead><tr><th>OWASP Top 10:2021 Category</th><th>Findings</th></tr></thead>
+              <tbody>${owaspReportRows.map((item) => `<tr><td>${escapeReportText(item.category)}</td><td>${item.count}</td></tr>`).join('')}</tbody>
+            </table>
+          ` : ''}
 
           <div class="cover-note"><strong>How to read this report</strong><br>Semgrep matches code against security rules. Each result is a potential issue that should be reviewed in context; it is not automatically proof of an exploitable vulnerability.</div>
           <footer class="report-footer"><span>SentinelAI · Intelligent Application Security</span><span>Generated ${escapeReportText(lastScan || '')}</span></footer>
@@ -1146,6 +1250,117 @@ function App() {
           </article>
         </section>
 
+        <section
+          aria-label="OWASP Top 10:2021 dashboard"
+          style={{
+            border: '1px solid rgba(148, 163, 184, 0.22)',
+            borderRadius: '18px',
+            padding: '22px',
+            margin: '0 0 28px',
+            background: 'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '16px' }}>
+            <div>
+              <div className="eyebrow">OWASP TOP 10:2021 MAPPING</div>
+              <h2 style={{ margin: '6px 0 4px', fontSize: '18px' }}>OWASP Top 10 breakdown</h2>
+              <p style={{ margin: 0, opacity: 0.7, fontSize: '13px' }}>
+                {hasScanned
+                  ? 'Categories mapped from Semgrep metadata and CWE classification.'
+                  : 'Run a scan to view OWASP Top 10:2021 categories.'}
+              </p>
+            </div>
+            {owaspFilter !== 'All' && (
+              <button
+                type="button"
+                onClick={() => setOwaspFilter('All')}
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid rgba(129, 140, 248, 0.45)',
+                  background: 'rgba(79, 70, 229, 0.16)',
+                  color: 'inherit',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                }}
+              >
+                Show all OWASP categories
+              </button>
+            )}
+          </div>
+
+          {!hasScanned ? (
+            <p style={{ margin: 0, fontSize: '13px', opacity: 0.7 }}>Awaiting scan results.</p>
+          ) : findings.length === 0 ? (
+            <p style={{ margin: 0, fontSize: '13px', opacity: 0.7 }}>No findings returned for this scan.</p>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' }}>
+              {owaspSummary.map((item) => {
+                const isSelected = owaspFilter === item.key
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setOwaspFilter(isSelected ? 'All' : item.key)}
+                    style={{
+                      textAlign: 'left',
+                      padding: '13px 14px',
+                      borderRadius: '12px',
+                      border: isSelected
+                        ? '1px solid rgba(129, 140, 248, 0.85)'
+                        : '1px solid rgba(148, 163, 184, 0.2)',
+                      background: isSelected
+                        ? 'rgba(79, 70, 229, 0.22)'
+                        : 'rgba(148, 163, 184, 0.045)',
+                      color: 'inherit',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ fontSize: '11px', fontWeight: 700, color: '#a5b4fc', marginBottom: '4px' }}>
+                      {item.id}
+                    </div>
+                    <div style={{ fontSize: '13px', fontWeight: 650, marginBottom: '8px' }}>
+                      {item.name}
+                    </div>
+                    <div style={{ fontSize: '12px', opacity: 0.8 }}>
+                      {item.count} finding(s) {isSelected ? '· Filtered' : ''}
+                    </div>
+                  </button>
+                )
+              })}
+              {unmappedOwaspCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOwaspFilter(owaspFilter === 'UNMAPPED' ? 'All' : 'UNMAPPED')}
+                  style={{
+                    textAlign: 'left',
+                    padding: '13px 14px',
+                    borderRadius: '12px',
+                    border: owaspFilter === 'UNMAPPED'
+                      ? '1px solid rgba(148, 163, 184, 0.7)'
+                      : '1px solid rgba(148, 163, 184, 0.18)',
+                    background: owaspFilter === 'UNMAPPED'
+                      ? 'rgba(148, 163, 184, 0.16)'
+                      : 'rgba(148, 163, 184, 0.03)',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontSize: '11px', fontWeight: 700, opacity: 0.75, marginBottom: '4px' }}>
+                    UNMAPPED
+                  </div>
+                  <div style={{ fontSize: '13px', fontWeight: 650, marginBottom: '8px' }}>
+                    No OWASP Top 10:2021 tag
+                  </div>
+                  <div style={{ fontSize: '12px', opacity: 0.8 }}>
+                    {unmappedOwaspCount} finding(s)
+                  </div>
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+
         <style>{`
           @media (max-width: 900px) {
             section[aria-label="Visual security analytics"] {
@@ -1214,110 +1429,134 @@ function App() {
             <>
               <div
                 className="finding-filters"
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: '12px',
-                margin: '18px 0',
-                alignItems: 'center',
-              }}
-            >
-              <input
-                type="search"
-                value={searchTerm}
-                onChange={(event) => setSearchTerm(event.target.value)}
-                placeholder="Search by rule, message, or file..."
-                aria-label="Search security findings"
                 style={{
-                  flex: '1 1 260px',
-                  minWidth: '180px',
-                  padding: '12px 14px',
-                  borderRadius: '10px',
-                  border: '1px solid rgba(148, 163, 184, 0.3)',
-                  background: 'rgba(15, 23, 42, 0.65)',
-                  color: 'inherit',
-                  font: 'inherit',
-                  outlineOffset: '2px',
-                }}
-              />
-              <select
-                value={severityFilter}
-                onChange={(event) =>
-                  setSeverityFilter(event.target.value as 'All' | Severity)
-                }
-                aria-label="Filter findings by severity"
-                style={{
-                  flex: '0 0 180px',
-                  padding: '12px 14px',
-                  borderRadius: '10px',
-                  border: '1px solid rgba(148, 163, 184, 0.3)',
-                  background: 'rgba(15, 23, 42, 0.65)',
-                  color: 'inherit',
-                  font: 'inherit',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '12px',
+                  margin: '18px 0',
+                  alignItems: 'center',
                 }}
               >
-                <option value="All">All severities</option>
-                <option value="Critical">Critical</option>
-                <option value="High">High</option>
-                <option value="Medium">Medium</option>
-                <option value="Low">Low</option>
-                <option value="Info">Info</option>
-              </select>
-              <select
-                value={sortOrder}
-                onChange={(event) =>
-                  setSortOrder(event.target.value as typeof sortOrder)
-                }
-                aria-label="Sort security findings"
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(event) => setSearchTerm(event.target.value)}
+                  placeholder="Search by rule, message, file, CWE, or OWASP..."
+                  aria-label="Search security findings"
+                  style={{
+                    flex: '1 1 240px',
+                    minWidth: '180px',
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: '1px solid rgba(148, 163, 184, 0.3)',
+                    background: 'rgba(15, 23, 42, 0.65)',
+                    color: 'inherit',
+                    font: 'inherit',
+                    outlineOffset: '2px',
+                  }}
+                />
+                <select
+                  value={severityFilter}
+                  onChange={(event) =>
+                    setSeverityFilter(event.target.value as 'All' | Severity)
+                  }
+                  aria-label="Filter findings by severity"
+                  style={{
+                    flex: '0 0 165px',
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: '1px solid rgba(148, 163, 184, 0.3)',
+                    background: 'rgba(15, 23, 42, 0.65)',
+                    color: 'inherit',
+                    font: 'inherit',
+                  }}
+                >
+                  <option value="All">All severities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                  <option value="Info">Info</option>
+                </select>
+                <select
+                  value={owaspFilter}
+                  onChange={(event) => setOwaspFilter(event.target.value)}
+                  aria-label="Filter findings by OWASP Top 10 category"
+                  style={{
+                    flex: '0 1 220px',
+                    minWidth: '180px',
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: '1px solid rgba(148, 163, 184, 0.3)',
+                    background: 'rgba(15, 23, 42, 0.65)',
+                    color: 'inherit',
+                    font: 'inherit',
+                  }}
+                >
+                  <option value="All">All OWASP categories</option>
+                  {OWASP_TOP_10_ORDER.map((id) => (
+                    <option key={id} value={id}>
+                      {id} · {OWASP_TOP_10_NAMES[id]}
+                    </option>
+                  ))}
+                  <option value="UNMAPPED">Unmapped OWASP</option>
+                </select>
+                <select
+                  value={sortOrder}
+                  onChange={(event) =>
+                    setSortOrder(event.target.value as typeof sortOrder)
+                  }
+                  aria-label="Sort security findings"
+                  style={{
+                    flex: '0 1 200px',
+                    minWidth: '165px',
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: '1px solid rgba(148, 163, 184, 0.3)',
+                    background: 'rgba(15, 23, 42, 0.65)',
+                    color: 'inherit',
+                    font: 'inherit',
+                  }}
+                >
+                  <option value="severity-desc">Sort: Highest severity</option>
+                  <option value="severity-asc">Sort: Lowest severity</option>
+                  <option value="file-asc">Sort: File A–Z</option>
+                  <option value="file-desc">Sort: File Z–A</option>
+                  <option value="line-asc">Sort: File and line</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchTerm('')
+                    setSeverityFilter('All')
+                    setOwaspFilter('All')
+                    setSortOrder('severity-desc')
+                  }}
+                  style={{
+                    padding: '12px 14px',
+                    borderRadius: '10px',
+                    border: '1px solid rgba(148, 163, 184, 0.3)',
+                    background: 'transparent',
+                    color: 'inherit',
+                    font: 'inherit',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Clear filters
+                </button>
+              </div>
+              <div
+                role="status"
+                aria-live="polite"
                 style={{
-                  flex: '0 1 210px',
-                  minWidth: '170px',
-                  padding: '12px 14px',
-                  borderRadius: '10px',
-                  border: '1px solid rgba(148, 163, 184, 0.3)',
-                  background: 'rgba(15, 23, 42, 0.65)',
-                  color: 'inherit',
-                  font: 'inherit',
+                  flex: '1 1 100%',
+                  fontSize: '12px',
+                  opacity: 0.72,
+                  padding: '0 2px 2px',
                 }}
               >
-                <option value="severity-desc">Sort: Highest severity</option>
-                <option value="severity-asc">Sort: Lowest severity</option>
-                <option value="file-asc">Sort: File A–Z</option>
-                <option value="file-desc">Sort: File Z–A</option>
-                <option value="line-asc">Sort: File and line</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchTerm('')
-                  setSeverityFilter('All')
-                  setSortOrder('severity-desc')
-                }}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: '10px',
-                  border: '1px solid rgba(148, 163, 184, 0.3)',
-                  background: 'transparent',
-                  color: 'inherit',
-                  font: 'inherit',
-                  cursor: 'pointer',
-                }}
-              >
-                Clear filters
-              </button>
-            </div>
-            <div
-              role="status"
-              aria-live="polite"
-              style={{
-                flex: '1 1 100%',
-                fontSize: '12px',
-                opacity: 0.72,
-                padding: '0 2px 2px',
-              }}
-            >
-              Showing {filteredFindings.length} of {findings.length} finding(s)
-              {(searchTerm.trim() || severityFilter !== 'All') ? ' · Filters active' : ''}
+                Showing {filteredFindings.length} of {findings.length} finding(s)
+                {(searchTerm.trim() || severityFilter !== 'All' || owaspFilter !== 'All') ? ' · Filters active' : ''}
               </div>
             </>
           )}
@@ -1352,7 +1591,7 @@ function App() {
             {hasScanned && findings.length > 0 && filteredFindings.length === 0 && (
               <div className="empty-findings">
                 <p>No findings match your filters.</p>
-                <span>Try another search term or choose a different severity.</span>
+                <span>Try another search term, OWASP category, or severity.</span>
               </div>
             )}
 
@@ -1381,6 +1620,26 @@ function App() {
 
                   <div>
                     <strong>{finding.ruleId}</strong>
+                    <div style={{ marginTop: '4px', marginBottom: '4px' }}>
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                          fontSize: '11px',
+                          fontWeight: 600,
+                          background: finding.owaspCategory
+                            ? 'rgba(99, 102, 241, 0.16)'
+                            : 'rgba(148, 163, 184, 0.12)',
+                          border: finding.owaspCategory
+                            ? '1px solid rgba(129, 140, 248, 0.45)'
+                            : '1px solid rgba(148, 163, 184, 0.25)',
+                          color: finding.owaspCategory ? '#c7d2fe' : '#94a3b8',
+                        }}
+                      >
+                        {getOwaspBadgeLabel(finding.owaspCategory)}
+                      </span>
+                    </div>
                     <p>{finding.message}</p>
                   </div>
                 </div>
@@ -1443,6 +1702,26 @@ function App() {
                 <div>
                   <p className="eyebrow">VULNERABILITY DETAILS</p>
                   <h2 id="finding-detail-title">{selectedFinding.ruleId}</h2>
+                  <div style={{ marginTop: '8px' }}>
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        padding: '3px 10px',
+                        borderRadius: '999px',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        background: selectedFinding.owaspCategory
+                          ? 'rgba(99, 102, 241, 0.18)'
+                          : 'rgba(148, 163, 184, 0.14)',
+                        border: selectedFinding.owaspCategory
+                          ? '1px solid rgba(129, 140, 248, 0.5)'
+                          : '1px solid rgba(148, 163, 184, 0.28)',
+                        color: selectedFinding.owaspCategory ? '#c7d2fe' : '#94a3b8',
+                      }}
+                    >
+                      OWASP Top 10:2021 · {getOwaspBadgeLabel(selectedFinding.owaspCategory)}
+                    </span>
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -1478,6 +1757,10 @@ function App() {
                 <div>
                   <strong>Severity</strong>
                   <p>{selectedFinding.severity}</p>
+                </div>
+                <div>
+                  <strong>OWASP Top 10:2021</strong>
+                  <p>{getOwaspBadgeLabel(selectedFinding.owaspCategory)}</p>
                 </div>
                 <div>
                   <strong>Affected location</strong>
@@ -1602,6 +1885,7 @@ function App() {
                 {(() => {
                   const guidance = getRemediationGuidance(selectedFinding)
                   const metadataItems: Array<[string, unknown]> = [
+                    ['OWASP Top 10:2021', getOwaspBadgeLabel(selectedFinding.owaspCategory)],
                     ['CWE', guidance.cwe],
                     ['Category', guidance.category],
                     ['Technology', guidance.technology],
@@ -1764,5 +2048,3 @@ function App() {
 }
 
 export default App
-
-
