@@ -73,6 +73,14 @@ type ScanHistoryItem = {
   severityCounts: Record<string, number>
 }
 
+type AiExplanation = {
+  source: 'gemini-ai' | 'heuristic-fallback'
+  rootCause: string
+  impact: string
+  patchedCode: string
+  verificationSteps: string[]
+}
+
 const OWASP_TOP_10_ORDER = [
   'A01:2021',
   'A02:2021',
@@ -426,6 +434,10 @@ function App() {
     basis: 'automated-triage',
   })
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null)
+  const [aiExplanation, setAiExplanation] = useState<AiExplanation | null>(null)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiError, setAiError] = useState('')
+
   const [searchTerm, setSearchTerm] = useState('')
   const [severityFilter, setSeverityFilter] = useState<'All' | Severity>('All')
   const [owaspFilter, setOwaspFilter] = useState<string>('All')
@@ -441,6 +453,52 @@ function App() {
   const [historyError, setHistoryError] = useState('')
   const [openingHistoryId, setOpeningHistoryId] = useState<string | null>(null)
   const [deletingHistoryId, setDeletingHistoryId] = useState<string | null>(null)
+
+  function selectFinding(finding: Finding | null) {
+    setSelectedFinding(finding)
+    setAiExplanation(null)
+    setAiError('')
+    setAiLoading(false)
+  }
+
+  async function requestAiExplanation(finding: Finding) {
+    setAiLoading(true)
+    setAiError('')
+    setAiExplanation(null)
+
+    try {
+      const response = await fetch('http://localhost:5000/api/explain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ruleId: finding.ruleId,
+          file: finding.file,
+          line: finding.line,
+          message: finding.message,
+          severity: finding.severity,
+          owaspCategory: finding.owaspCategory ?? null,
+          risk: getFindingRisk(finding),
+          metadata: finding.metadata || {},
+          sourceCode: finding.sourceCode || [],
+        }),
+      })
+
+      const data = (await response.json()) as AiExplanation & { error?: string }
+      if (!response.ok) {
+        throw new Error(data.error || 'Could not generate explanation.')
+      }
+
+      setAiExplanation(data)
+    } catch (error) {
+      setAiError(
+        error instanceof Error
+          ? error.message
+          : 'Could not generate AI explanation.',
+      )
+    } finally {
+      setAiLoading(false)
+    }
+  }
 
   const loadScanHistory = useCallback(async () => {
     setHistoryLoading(true)
@@ -517,7 +575,7 @@ function App() {
       setLastScan(
         data.scannedAt ? new Date(data.scannedAt).toLocaleString() : 'Saved scan',
       )
-      setSelectedFinding(null)
+      selectFinding(null)
       setSearchTerm('')
       setSeverityFilter('All')
       setOwaspFilter('All')
@@ -578,7 +636,7 @@ function App() {
     setHasScanned(false)
     setFindings([])
     setRepositoryRisk({ score: 0, band: 'None', basis: 'automated-triage' })
-    setSelectedFinding(null)
+    selectFinding(null)
     setOwaspFilter('All')
     setScannedRepository('')
 
@@ -2040,11 +2098,11 @@ function App() {
                   role="button"
                   tabIndex={0}
                   aria-label={`View details for ${finding.ruleId}`}
-                  onClick={() => setSelectedFinding(finding)}
+                  onClick={() => selectFinding(finding)}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault()
-                      setSelectedFinding(finding)
+                      selectFinding(finding)
                     }
                   }}
                   style={{ cursor: 'pointer' }}
@@ -2209,7 +2267,7 @@ function App() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => setSelectedFinding(null)}
+                      onClick={() => selectFinding(null)}
                       aria-label="Close vulnerability details"
                       style={{
                         padding: '8px 12px',
@@ -2268,6 +2326,133 @@ function App() {
                         </code>
                       </p>
                     </div>
+
+                    <div
+                      style={{
+                        padding: '16px',
+                        borderRadius: '12px',
+                        border: '1px solid rgba(129, 140, 248, 0.35)',
+                        background: 'rgba(79, 70, 229, 0.10)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '12px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div>
+                          <strong>AI Security Assistant</strong>
+                          <p
+                            style={{
+                              margin: '4px 0 0',
+                              fontSize: '12px',
+                              opacity: 0.78,
+                            }}
+                          >
+                            Generate a grounded root-cause explanation and code
+                            patch for this finding.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void requestAiExplanation(selectedFinding)}
+                          disabled={aiLoading}
+                          style={{
+                            padding: '9px 14px',
+                            borderRadius: '9px',
+                            border: '1px solid rgba(129, 140, 248, 0.6)',
+                            background: 'rgba(79, 70, 229, 0.28)',
+                            color: 'inherit',
+                            font: 'inherit',
+                            fontWeight: 600,
+                            cursor: aiLoading ? 'wait' : 'pointer',
+                          }}
+                        >
+                          {aiLoading
+                            ? 'Analyzing...'
+                            : '✳ Explain & Patch with AI'}
+                        </button>
+                      </div>
+
+                      {aiError && (
+                        <p
+                          style={{
+                            color: '#fca5a5',
+                            marginTop: '10px',
+                            fontSize: '13px',
+                          }}
+                        >
+                          {aiError}
+                        </p>
+                      )}
+
+                      {aiExplanation && (
+                        <div
+                          style={{
+                            marginTop: '14px',
+                            display: 'grid',
+                            gap: '12px',
+                          }}
+                        >
+                          <div style={{ fontSize: '11px', opacity: 0.75 }}>
+                            Source:{' '}
+                            {aiExplanation.source === 'gemini-ai'
+                              ? 'Gemini AI (grounded to Semgrep finding)'
+                              : 'Rule & AST context analyzer (set GEMINI_API_KEY for live LLM patches)'}
+                          </div>
+                          <div>
+                            <strong>Root cause</strong>
+                            <p style={{ margin: '4px 0 0', lineHeight: 1.65 }}>
+                              {aiExplanation.rootCause}
+                            </p>
+                          </div>
+                          <div>
+                            <strong>Security impact</strong>
+                            <p style={{ margin: '4px 0 0', lineHeight: 1.65 }}>
+                              {aiExplanation.impact}
+                            </p>
+                          </div>
+                          <div>
+                            <strong>Suggested secure patch</strong>
+                            <pre
+                              style={{
+                                padding: '12px',
+                                borderRadius: '8px',
+                                border: '1px solid rgba(148, 163, 184, 0.25)',
+                                background: 'rgba(2, 6, 23, 0.8)',
+                                whiteSpace: 'pre-wrap',
+                                overflowWrap: 'anywhere',
+                                fontSize: '0.84rem',
+                                marginTop: '6px',
+                              }}
+                            >
+                              <code>{aiExplanation.patchedCode}</code>
+                            </pre>
+                          </div>
+                          {aiExplanation.verificationSteps.length > 0 && (
+                            <div>
+                              <strong>AI verification steps</strong>
+                              <ul
+                                style={{
+                                  margin: '4px 0 0',
+                                  paddingLeft: '20px',
+                                  lineHeight: 1.65,
+                                }}
+                              >
+                                {aiExplanation.verificationSteps.map((step) => (
+                                  <li key={step}>{step}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     <div
                       style={{
                         width: '100%',

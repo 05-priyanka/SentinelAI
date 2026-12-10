@@ -215,7 +215,7 @@ function severityCountsFor(findings: Finding[]) {
 }
 
 app.use(cors())
-app.use(express.json({ limit: '10kb' }))
+app.use(express.json({ limit: '25kb' }))
 
 app.get('/', (_req, res) => {
   res.json({
@@ -328,6 +328,160 @@ app.delete('/api/scans/:id', (req, res) => {
   } catch (error) {
     console.error('Could not delete scan history entry:', error)
     return res.status(500).json({ error: 'Could not delete scan history entry.' })
+  }
+})
+
+type ExplainRequestBody = {
+  ruleId?: string
+  file?: string
+  line?: number
+  message?: string
+  severity?: string
+  owaspCategory?: OwaspCategory
+  risk?: FindingRisk
+  metadata?: Record<string, unknown>
+  sourceCode?: SourceLine[]
+}
+
+function buildFallbackExplanation(payload: ExplainRequestBody) {
+  const ruleId = payload.ruleId || 'Unknown rule'
+  const file = payload.file || 'unknown-file'
+  const line = payload.line ?? 1
+  const message = payload.message || 'Static analysis rule matched.'
+  const owaspLabel = payload.owaspCategory
+    ? `${payload.owaspCategory.id} (${payload.owaspCategory.name})`
+    : 'Unmapped OWASP Top 10:2021'
+  const riskLabel = payload.risk
+    ? `${payload.risk.score}/100 (${payload.risk.band})`
+    : 'Not scored'
+  const flaggedLine = payload.sourceCode?.find((entry) => entry.line === line)?.text?.trim()
+  const cweText = Array.isArray(payload.metadata?.cwe)
+    ? payload.metadata?.cwe.join(', ')
+    : typeof payload.metadata?.cwe === 'string'
+      ? payload.metadata.cwe
+      : null
+
+  const rootCause = [
+    `Semgrep rule "${ruleId}" flagged ${file}:${line} (${owaspLabel}, triage risk ${riskLabel}).`,
+    flaggedLine ? `Flagged statement: \`${flaggedLine}\`.` : '',
+    message,
+    cweText ? `Associated weakness: ${cweText}.` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  const suggestedFix =
+    typeof payload.metadata?.fix === 'string' && payload.metadata.fix.trim()
+      ? payload.metadata.fix.trim()
+      : `// Inspect ${file}:${line} and validate/sanitize untrusted inputs before rendering or executing:\n` +
+        (flaggedLine
+          ? `// Flagged code: ${flaggedLine}\n// Enforce strict allowlist validation, safe URL scheme checks, or parameterized APIs.`
+          : '// Enforce strict input validation, safe URL/scheme allowlists, or parameterized queries.')
+
+  return {
+    source: 'heuristic-fallback' as const,
+    rootCause,
+    impact: `If untrusted data reaches ${file}:${line} without validation or encoding, it could be abused under ${owaspLabel} depending on application context.`,
+    patchedCode: suggestedFix,
+    verificationSteps: [
+      `Trace inputs reaching ${file}:${line} and confirm untrusted schemes or payloads are rejected.`,
+      'Verify normal application behavior and run unit/integration tests.',
+      'Re-run SentinelAI on the repository to confirm the finding is resolved.',
+    ],
+  }
+}
+
+app.post('/api/explain', async (req, res) => {
+  const body = (req.body || {}) as ExplainRequestBody
+
+  if (typeof body.ruleId !== 'string' || !body.ruleId.trim()) {
+    return res.status(400).json({ error: 'A valid finding ruleId is required.' })
+  }
+
+  const fallback = buildFallbackExplanation(body)
+  const apiKey = process.env.GEMINI_API_KEY?.trim()
+
+  if (!apiKey) {
+    return res.json(fallback)
+  }
+
+  const excerptText =
+    Array.isArray(body.sourceCode) && body.sourceCode.length > 0
+      ? body.sourceCode
+          .slice(0, 15)
+          .map((entry) => `${entry.line === body.line ? '>>' : '  '} ${entry.line}: ${entry.text}`)
+          .join('\n')
+      : 'No source excerpt available.'
+
+  const prompt = [
+    'You are an application security engineer explaining a verified Semgrep finding.',
+    'Stay strictly grounded in the provided finding and source snippet. Do not invent other vulnerabilities.',
+    'Return ONLY valid JSON with keys: "rootCause" (string), "impact" (string), "patchedCode" (string), "verificationSteps" (array of 3 short strings).',
+    '',
+    `Rule ID: ${body.ruleId}`,
+    `Severity: ${body.severity || 'Unknown'}`,
+    `OWASP Top 10:2021: ${body.owaspCategory ? `${body.owaspCategory.id} - ${body.owaspCategory.name}` : 'Unmapped'}`,
+    `Triage Risk Score: ${body.risk ? `${body.risk.score}/100 (${body.risk.band})` : 'Unscored'}`,
+    `Location: ${body.file || 'unknown'}:${body.line ?? 1}`,
+    `Scanner Message: ${body.message || ''}`,
+    `CWE: ${JSON.stringify(body.metadata?.cwe ?? null)}`,
+    'Source Excerpt:',
+    excerptText,
+  ].join('\n')
+
+  try {
+    const response = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.2,
+          },
+        }),
+      },
+    )
+
+    if (!response.ok) {
+      return res.json(fallback)
+    }
+
+    const result = (await response.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> }
+      }>
+    }
+
+    const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text
+    if (!rawText) {
+      return res.json(fallback)
+    }
+
+    const parsed = JSON.parse(rawText) as {
+      rootCause?: string
+      impact?: string
+      patchedCode?: string
+      verificationSteps?: string[]
+    }
+
+    return res.json({
+      source: 'gemini-ai' as const,
+      rootCause: parsed.rootCause || fallback.rootCause,
+      impact: parsed.impact || fallback.impact,
+      patchedCode: parsed.patchedCode || fallback.patchedCode,
+      verificationSteps:
+        Array.isArray(parsed.verificationSteps) && parsed.verificationSteps.length > 0
+          ? parsed.verificationSteps
+          : fallback.verificationSteps,
+    })
+  } catch {
+    return res.json(fallback)
   }
 })
 
