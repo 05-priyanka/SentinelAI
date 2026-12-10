@@ -32,8 +32,21 @@ db.exec(`
   )
 `)
 
-
 type OwaspCategory = { id: string; name: string; version: string } | null
+type RiskBand = 'Critical' | 'High' | 'Medium' | 'Low' | 'None'
+
+type FindingRisk = {
+  score: number
+  band: Exclude<RiskBand, 'None'>
+  basis: 'automated-triage'
+}
+
+type RepositoryRiskSummary = {
+  score: number
+  band: RiskBand
+  basis: 'automated-triage'
+  disclaimer: string
+}
 
 const OWASP_CWE_MAP: Record<string, string> = {
   '22': 'A01:2021', '23': 'A01:2021', '35': 'A01:2021', '59': 'A01:2021',
@@ -48,6 +61,7 @@ const OWASP_CWE_MAP: Record<string, string> = {
   '117': 'A09:2021', '223': 'A09:2021', '532': 'A09:2021', '778': 'A09:2021',
   '918': 'A10:2021',
 }
+
 const OWASP_NAMES: Record<string, string> = {
   'A01:2021': 'Broken Access Control', 'A02:2021': 'Cryptographic Failures',
   'A03:2021': 'Injection', 'A04:2021': 'Insecure Design',
@@ -57,6 +71,20 @@ const OWASP_NAMES: Record<string, string> = {
   'A09:2021': 'Security Logging and Monitoring Failures',
   'A10:2021': 'Server-Side Request Forgery (SSRF)',
 }
+
+const OWASP_RISK_BONUS: Record<string, number> = {
+  'A01:2021': 15,
+  'A02:2021': 12,
+  'A03:2021': 15,
+  'A04:2021': 10,
+  'A05:2021': 8,
+  'A06:2021': 10,
+  'A07:2021': 14,
+  'A08:2021': 12,
+  'A09:2021': 6,
+  'A10:2021': 14,
+}
+
 function classifyOwasp(metadata: Record<string, unknown>): OwaspCategory {
   const raw = metadata.owasp
   const values = (Array.isArray(raw) ? raw : raw == null ? [] : [raw])
@@ -78,6 +106,42 @@ function classifyOwasp(metadata: Record<string, unknown>): OwaspCategory {
   return null
 }
 
+function scoreToBand(score: number): Exclude<RiskBand, 'None'> {
+  if (score >= 80) return 'Critical'
+  if (score >= 55) return 'High'
+  if (score >= 30) return 'Medium'
+  return 'Low'
+}
+
+function calculateFindingRisk(
+  severity: string,
+  owaspCategory: OwaspCategory,
+  metadata: Record<string, unknown>,
+): FindingRisk {
+  const normalized = severity.toUpperCase()
+  const baseScore =
+    normalized === 'CRITICAL'
+      ? 85
+      : normalized === 'HIGH' || normalized === 'ERROR'
+        ? 70
+        : normalized === 'MEDIUM' || normalized === 'WARNING'
+          ? 45
+          : normalized === 'LOW'
+            ? 25
+            : 12
+
+  const owaspBonus = owaspCategory?.id ? (OWASP_RISK_BONUS[owaspCategory.id] ?? 6) : 0
+  const hasCwe = Boolean(metadata.cwe)
+  const cweBonus = hasCwe && !owaspCategory?.id ? 4 : hasCwe ? 2 : 0
+  const score = Math.min(100, Math.max(5, baseScore + owaspBonus + cweBonus))
+
+  return {
+    score,
+    band: scoreToBand(score),
+    basis: 'automated-triage',
+  }
+}
+
 type SourceLine = { line: number; text: string }
 type Finding = {
   ruleId: string
@@ -87,7 +151,52 @@ type Finding = {
   severity: string
   metadata: Record<string, unknown>
   owaspCategory?: OwaspCategory
+  risk?: FindingRisk
   sourceCode: SourceLine[]
+}
+
+function ensureFindingRisk(finding: Finding): FindingRisk {
+  if (finding.risk && typeof finding.risk.score === 'number') {
+    return finding.risk
+  }
+  const owasp = finding.owaspCategory ?? classifyOwasp(finding.metadata || {})
+  return calculateFindingRisk(finding.severity, owasp, finding.metadata || {})
+}
+
+function calculateRepositoryRisk(findings: Finding[]): RepositoryRiskSummary {
+  const disclaimer =
+    'Automated prioritization score based on severity and OWASP/CWE context; not confirmed exploitability.'
+
+  if (findings.length === 0) {
+    return {
+      score: 0,
+      band: 'None',
+      basis: 'automated-triage',
+      disclaimer,
+    }
+  }
+
+  const rankedScores = findings
+    .map((finding) => ensureFindingRisk(finding).score)
+    .sort((a, b) => b - a)
+
+  const weights = [1.0, 0.65, 0.4, 0.25, 0.15]
+  let weightedSum = 0
+  let totalWeight = 0
+
+  rankedScores.forEach((score, index) => {
+    const weight = weights[index] ?? 0.1
+    weightedSum += score * weight
+    totalWeight += weight
+  })
+
+  const score = Math.min(100, Math.round(weightedSum / totalWeight))
+  return {
+    score,
+    band: scoreToBand(score),
+    basis: 'automated-triage',
+    disclaimer,
+  }
 }
 
 function severityCountsFor(findings: Finding[]) {
@@ -182,6 +291,12 @@ app.get('/api/scans/:id', (req, res) => {
       return res.status(404).json({ error: 'Scan history entry not found.' })
     }
 
+    const parsedFindings: Finding[] = (JSON.parse(row.findings) as Finding[]).map((item) => ({
+      ...item,
+      owaspCategory: item.owaspCategory ?? classifyOwasp(item.metadata || {}),
+      risk: ensureFindingRisk(item),
+    }))
+
     return res.json({
       id: row.id,
       repositoryUrl: row.repositoryUrl,
@@ -189,9 +304,10 @@ app.get('/api/scans/:id', (req, res) => {
       summary: {
         findings: row.findingCount,
         severityCounts: JSON.parse(row.severityCounts),
+        risk: calculateRepositoryRisk(parsedFindings),
       },
       scannerErrors: JSON.parse(row.scannerErrors),
-      findings: JSON.parse(row.findings),
+      findings: parsedFindings,
     })
   } catch (error) {
     console.error('Could not retrieve saved scan:', error)
@@ -248,8 +364,6 @@ function runSemgrep(
   })
 }
 
-// Read a small, bounded excerpt around the reported line.
-// The resolved path must stay inside the temporary repository directory.
 async function getSourceExcerpt(
   repositoryDirectory: string,
   relativeFile: string,
@@ -280,8 +394,6 @@ async function getSourceExcerpt(
       text: text.slice(0, 1000),
     }))
   } catch {
-    // Binary, missing, unreadable, or otherwise unavailable source files
-    // should not make the whole repository scan fail.
     return []
   }
 }
@@ -391,28 +503,36 @@ app.post('/api/scan', async (req, res) => {
     }
 
     const findings: Finding[] = await Promise.all(
-      (scanResult.results || []).map(async (finding) => ({
-        ruleId: finding.check_id,
-        file: finding.path,
-        line: finding.start.line,
-        message: finding.extra.message,
-        severity: finding.extra.severity || 'INFO',
-        metadata: finding.extra.metadata || {},
-        owaspCategory: classifyOwasp(finding.extra.metadata || {}),
-        sourceCode: await getSourceExcerpt(
-          repositoryDirectory,
-          finding.path,
-          finding.start.line,
-        ),
-      })),
+      (scanResult.results || []).map(async (finding) => {
+        const metadata = finding.extra.metadata || {}
+        const severity = finding.extra.severity || 'INFO'
+        const owaspCategory = classifyOwasp(metadata)
+        const risk = calculateFindingRisk(severity, owaspCategory, metadata)
+
+        return {
+          ruleId: finding.check_id,
+          file: finding.path,
+          line: finding.start.line,
+          message: finding.extra.message,
+          severity,
+          metadata,
+          owaspCategory,
+          risk,
+          sourceCode: await getSourceExcerpt(
+            repositoryDirectory,
+            finding.path,
+            finding.start.line,
+          ),
+        }
+      }),
     )
 
     const scanId = randomUUID()
     const scannedAt = new Date().toISOString()
     const severityCounts = severityCountsFor(findings)
+    const riskSummary = calculateRepositoryRisk(findings)
     const scannerErrors = scanResult.errors || []
 
-    // Save the full result so a previous scan can be opened without rerunning it.
     db.prepare(`
       INSERT INTO scans (
         id, repository_url, scanned_at, finding_count,
@@ -436,6 +556,7 @@ app.post('/api/scan', async (req, res) => {
       summary: {
         findings: findings.length,
         severityCounts,
+        risk: riskSummary,
       },
       findings,
       scannerErrors,

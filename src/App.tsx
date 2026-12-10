@@ -9,6 +9,21 @@ type OwaspCategory = {
   version: string
 } | null
 
+type RiskBand = 'Critical' | 'High' | 'Medium' | 'Low' | 'None'
+
+type FindingRisk = {
+  score: number
+  band: Exclude<RiskBand, 'None'>
+  basis?: string
+}
+
+type RepositoryRiskSummary = {
+  score: number
+  band: RiskBand
+  basis?: string
+  disclaimer?: string
+}
+
 type Finding = {
   ruleId: string
   file: string
@@ -17,6 +32,7 @@ type Finding = {
   severity: Severity
   metadata?: Record<string, unknown>
   owaspCategory?: OwaspCategory
+  risk?: FindingRisk
   sourceCode?: Array<{ line: number; text: string }>
 }
 
@@ -28,6 +44,7 @@ type ApiFinding = {
   severity?: string
   metadata?: Record<string, unknown>
   owaspCategory?: OwaspCategory
+  risk?: FindingRisk
   sourceCode?: Array<{ line: number; text: string }>
 }
 
@@ -42,6 +59,7 @@ type ApiResponse = {
   summary?: {
     findings?: number
     severityCounts?: Record<string, number>
+    risk?: RepositoryRiskSummary
   }
   findings?: ApiFinding[]
   scannerErrors?: Array<{ message?: string }>
@@ -79,6 +97,110 @@ const OWASP_TOP_10_NAMES: Record<string, string> = {
   'A08:2021': 'Software and Data Integrity Failures',
   'A09:2021': 'Security Logging and Monitoring Failures',
   'A10:2021': 'Server-Side Request Forgery (SSRF)',
+}
+
+const OWASP_RISK_BONUS: Record<string, number> = {
+  'A01:2021': 15,
+  'A02:2021': 12,
+  'A03:2021': 15,
+  'A04:2021': 10,
+  'A05:2021': 8,
+  'A06:2021': 10,
+  'A07:2021': 14,
+  'A08:2021': 12,
+  'A09:2021': 6,
+  'A10:2021': 14,
+}
+
+function scoreToBand(score: number): Exclude<RiskBand, 'None'> {
+  if (score >= 80) return 'Critical'
+  if (score >= 55) return 'High'
+  if (score >= 30) return 'Medium'
+  return 'Low'
+}
+
+function getFindingRisk(finding: Finding): FindingRisk {
+  if (finding.risk && typeof finding.risk.score === 'number') {
+    return {
+      score: finding.risk.score,
+      band: finding.risk.band || scoreToBand(finding.risk.score),
+      basis: finding.risk.basis || 'automated-triage',
+    }
+  }
+
+  const base =
+    finding.severity === 'Critical'
+      ? 85
+      : finding.severity === 'High'
+        ? 70
+        : finding.severity === 'Medium'
+          ? 45
+          : finding.severity === 'Low'
+            ? 25
+            : 12
+  const owaspId = finding.owaspCategory?.id
+  const owaspBonus = owaspId ? (OWASP_RISK_BONUS[owaspId] ?? 6) : 0
+  const hasCwe = Boolean(finding.metadata?.cwe)
+  const cweBonus = hasCwe && !owaspId ? 4 : hasCwe ? 2 : 0
+  const score = Math.min(100, Math.max(5, base + owaspBonus + cweBonus))
+
+  return {
+    score,
+    band: scoreToBand(score),
+    basis: 'automated-triage',
+  }
+}
+
+function getRepositoryRisk(
+  findings: Finding[],
+  summaryRisk?: RepositoryRiskSummary,
+): RepositoryRiskSummary {
+  if (summaryRisk && typeof summaryRisk.score === 'number') {
+    return summaryRisk
+  }
+
+  if (findings.length === 0) {
+    return {
+      score: 0,
+      band: 'None',
+      basis: 'automated-triage',
+    }
+  }
+
+  const ranked = findings
+    .map((finding) => getFindingRisk(finding).score)
+    .sort((a, b) => b - a)
+  const weights = [1.0, 0.65, 0.4, 0.25, 0.15]
+  let weightedSum = 0
+  let totalWeight = 0
+
+  ranked.forEach((score, index) => {
+    const weight = weights[index] ?? 0.1
+    weightedSum += score * weight
+    totalWeight += weight
+  })
+
+  const score = Math.min(100, Math.round(weightedSum / totalWeight))
+  return {
+    score,
+    band: scoreToBand(score),
+    basis: 'automated-triage',
+  }
+}
+
+function getRiskColor(band: RiskBand): string {
+  switch (band) {
+    case 'Critical':
+      return '#f43f5e'
+    case 'High':
+      return '#fb7185'
+    case 'Medium':
+      return '#fbbf24'
+    case 'Low':
+      return '#38bdf8'
+    default:
+      return '#a5b4fc'
+  }
 }
 
 function getOwaspBadgeLabel(owasp?: OwaspCategory): string {
@@ -123,7 +245,8 @@ function getRemediationPlan(finding: Finding): RemediationPlan {
 
   if (
     rule.includes('var-in-href') ||
-    (message.includes('href') && (message.includes('javascript:') || message.includes('template variable')))
+    (message.includes('href') &&
+      (message.includes('javascript:') || message.includes('template variable')))
   ) {
     return {
       title: 'Validate URL destinations before placing them in links',
@@ -156,7 +279,11 @@ function getRemediationPlan(finding: Finding): RemediationPlan {
     }
   }
 
-  if (rule.includes('hardcoded') || message.includes('hard-coded credential') || message.includes('hardcoded secret')) {
+  if (
+    rule.includes('hardcoded') ||
+    message.includes('hard-coded credential') ||
+    message.includes('hardcoded secret')
+  ) {
     return {
       title: 'Remove the secret from source code and rotate it',
       whyItMatters:
@@ -182,7 +309,11 @@ if (!apiKey) {
     }
   }
 
-  if (rule.includes('redirect') || message.includes('open redirect') || message.includes('redirect')) {
+  if (
+    rule.includes('redirect') ||
+    message.includes('open redirect') ||
+    message.includes('redirect')
+  ) {
     return {
       title: 'Restrict redirects to trusted destinations',
       whyItMatters:
@@ -289,13 +420,18 @@ function App() {
   const [isLoading, setIsLoading] = useState(false)
 
   const [findings, setFindings] = useState<Finding[]>([])
+  const [repositoryRisk, setRepositoryRisk] = useState<RepositoryRiskSummary>({
+    score: 0,
+    band: 'None',
+    basis: 'automated-triage',
+  })
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
   const [severityFilter, setSeverityFilter] = useState<'All' | Severity>('All')
   const [owaspFilter, setOwaspFilter] = useState<string>('All')
   const [sortOrder, setSortOrder] = useState<
-    'severity-desc' | 'severity-asc' | 'file-asc' | 'file-desc' | 'line-asc'
-  >('severity-desc')
+    'risk-desc' | 'severity-desc' | 'severity-asc' | 'file-asc' | 'file-desc' | 'line-asc'
+  >('risk-desc')
   const [scannedRepository, setScannedRepository] = useState('')
   const [hasScanned, setHasScanned] = useState(false)
   const [lastScan, setLastScan] = useState<string | null>(null)
@@ -312,7 +448,10 @@ function App() {
 
     try {
       const response = await fetch('http://localhost:5000/api/scans')
-      const data = (await response.json()) as { scans?: ScanHistoryItem[]; error?: string }
+      const data = (await response.json()) as {
+        scans?: ScanHistoryItem[]
+        error?: string
+      }
 
       if (!response.ok) {
         throw new Error(data.error || 'Could not load scan history.')
@@ -339,7 +478,9 @@ function App() {
     setHistoryError('')
 
     try {
-      const response = await fetch(`http://localhost:5000/api/scans/${encodeURIComponent(scanId)}`)
+      const response = await fetch(
+        `http://localhost:5000/api/scans/${encodeURIComponent(scanId)}`,
+      )
       const data = (await response.json()) as ApiResponse
 
       if (!response.ok) {
@@ -350,18 +491,26 @@ function App() {
         throw new Error('The saved scan did not contain valid findings.')
       }
 
-      const restoredFindings: Finding[] = data.findings.map((finding) => ({
-        ruleId: finding.ruleId,
-        file: finding.file,
-        line: finding.line,
-        message: finding.message,
-        severity: normalizeSeverity(finding.severity),
-        metadata: finding.metadata || {},
-        owaspCategory: finding.owaspCategory ?? null,
-        sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
-      }))
+      const restoredFindings: Finding[] = data.findings.map((finding) => {
+        const normalized: Finding = {
+          ruleId: finding.ruleId,
+          file: finding.file,
+          line: finding.line,
+          message: finding.message,
+          severity: normalizeSeverity(finding.severity),
+          metadata: finding.metadata || {},
+          owaspCategory: finding.owaspCategory ?? null,
+          risk: finding.risk,
+          sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
+        }
+        return {
+          ...normalized,
+          risk: getFindingRisk(normalized),
+        }
+      })
 
       setFindings(restoredFindings)
+      setRepositoryRisk(getRepositoryRisk(restoredFindings, data.summary?.risk))
       setScannedRepository(data.repositoryUrl || '')
       setRepository(data.repositoryUrl || '')
       setHasScanned(true)
@@ -372,7 +521,7 @@ function App() {
       setSearchTerm('')
       setSeverityFilter('All')
       setOwaspFilter('All')
-      setSortOrder('severity-desc')
+      setSortOrder('risk-desc')
       setScanMessage('Previous scan results loaded from history.')
       setScanError('')
       document.getElementById('findings')?.scrollIntoView({ behavior: 'smooth' })
@@ -394,9 +543,12 @@ function App() {
     setHistoryError('')
 
     try {
-      const response = await fetch(`http://localhost:5000/api/scans/${encodeURIComponent(scanId)}`, {
-        method: 'DELETE',
-      })
+      const response = await fetch(
+        `http://localhost:5000/api/scans/${encodeURIComponent(scanId)}`,
+        {
+          method: 'DELETE',
+        },
+      )
       const data = (await response.json()) as { error?: string }
 
       if (!response.ok) {
@@ -425,6 +577,7 @@ function App() {
     setScanError('')
     setHasScanned(false)
     setFindings([])
+    setRepositoryRisk({ score: 0, band: 'None', basis: 'automated-triage' })
     setSelectedFinding(null)
     setOwaspFilter('All')
     setScannedRepository('')
@@ -454,25 +607,35 @@ function App() {
         return
       }
 
-      const actualFindings: Finding[] = data.findings.map((finding) => ({
-        ruleId: finding.ruleId,
-        file: finding.file,
-        line: finding.line,
-        message: finding.message,
-        severity: normalizeSeverity(finding.severity),
-        metadata: finding.metadata || {},
-        owaspCategory: finding.owaspCategory ?? null,
-        sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
-      }))
+      const actualFindings: Finding[] = data.findings.map((finding) => {
+        const normalized: Finding = {
+          ruleId: finding.ruleId,
+          file: finding.file,
+          line: finding.line,
+          message: finding.message,
+          severity: normalizeSeverity(finding.severity),
+          metadata: finding.metadata || {},
+          owaspCategory: finding.owaspCategory ?? null,
+          risk: finding.risk,
+          sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
+        }
+        return {
+          ...normalized,
+          risk: getFindingRisk(normalized),
+        }
+      })
 
       setFindings(actualFindings)
+      setRepositoryRisk(getRepositoryRisk(actualFindings, data.summary?.risk))
       setScannedRepository(data.repositoryUrl || repository.trim())
       setHasScanned(true)
-      setLastScan(data.scannedAt ? new Date(data.scannedAt).toLocaleString() : new Date().toLocaleString())
-      await loadScanHistory()
-      setScanMessage(
-        data.message || 'The security scan completed successfully.',
+      setLastScan(
+        data.scannedAt
+          ? new Date(data.scannedAt).toLocaleString()
+          : new Date().toLocaleString(),
       )
+      await loadScanHistory()
+      setScanMessage(data.message || 'The security scan completed successfully.')
     } catch {
       setScanError(
         'Could not connect to the backend. Make sure it is running at http://localhost:5000 and that Semgrep can scan the repository.',
@@ -497,7 +660,9 @@ function App() {
     }
   }).filter((item) => item.count > 0)
 
-  const unmappedOwaspCount = findings.filter((finding) => !finding.owaspCategory?.id).length
+  const unmappedOwaspCount = findings.filter(
+    (finding) => !finding.owaspCategory?.id,
+  ).length
 
   const severityRank: Record<Severity, number> = {
     Critical: 5,
@@ -536,15 +701,18 @@ function App() {
         severityFilter === 'All' || finding.severity === severityFilter
 
       const matchesOwasp =
-        owaspFilter === 'All' || getOwaspFilterKey(finding.owaspCategory) === owaspFilter
+        owaspFilter === 'All' ||
+        getOwaspFilterKey(finding.owaspCategory) === owaspFilter
 
       return matchesSearch && matchesSeverity && matchesOwasp
     })
     .sort((a, b) => {
       switch (sortOrder) {
         case 'severity-asc':
-          return severityRank[a.severity] - severityRank[b.severity]
-            || a.file.localeCompare(b.file)
+          return (
+            severityRank[a.severity] - severityRank[b.severity] ||
+            a.file.localeCompare(b.file)
+          )
         case 'file-asc':
           return a.file.localeCompare(b.file) || a.line - b.line
         case 'file-desc':
@@ -552,9 +720,18 @@ function App() {
         case 'line-asc':
           return a.file.localeCompare(b.file) || a.line - b.line
         case 'severity-desc':
+          return (
+            severityRank[b.severity] - severityRank[a.severity] ||
+            getFindingRisk(b).score - getFindingRisk(a).score ||
+            a.file.localeCompare(b.file)
+          )
+        case 'risk-desc':
         default:
-          return severityRank[b.severity] - severityRank[a.severity]
-            || a.file.localeCompare(b.file)
+          return (
+            getFindingRisk(b).score - getFindingRisk(a).score ||
+            severityRank[b.severity] - severityRank[a.severity] ||
+            a.file.localeCompare(b.file)
+          )
       }
     })
 
@@ -563,7 +740,9 @@ function App() {
     const metadataFix = metadata.fix
     const metadataReferences = metadata.references
     const references = Array.isArray(metadataReferences)
-      ? metadataReferences.filter((reference): reference is string => typeof reference === 'string')
+      ? metadataReferences.filter(
+          (reference): reference is string => typeof reference === 'string',
+        )
       : []
 
     return {
@@ -586,8 +765,7 @@ function App() {
 
   function csvCell(value: unknown): string {
     let text = String(value ?? '')
-    // Reduce the risk of spreadsheet formula injection when a CSV is opened.
-    if (/^[\\s]*[=+@\\-]/.test(text)) text = `'${text}`
+    if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`
     return `"${text.replace(/"/g, '""')}"`
   }
 
@@ -597,9 +775,12 @@ function App() {
     const rows = [
       ['Repository', scannedRepository],
       ['Scan time', lastScan || ''],
+      ['Overall Risk Score', `${repositoryRisk.score}/100 (${repositoryRisk.band})`],
       [],
       [
         'Severity',
+        'Risk Score',
+        'Risk Band',
         'Rule ID',
         'OWASP Top 10 Category',
         'OWASP Top 10 Name',
@@ -613,8 +794,11 @@ function App() {
       ],
       ...findings.map((finding) => {
         const guidance = getRemediationGuidance(finding)
+        const risk = getFindingRisk(finding)
         return [
           finding.severity,
+          risk.score,
+          risk.band,
           finding.ruleId,
           finding.owaspCategory?.id ?? 'Unmapped',
           finding.owaspCategory?.name ?? '',
@@ -622,16 +806,18 @@ function App() {
           finding.line,
           finding.message,
           Array.isArray(guidance.cwe) ? guidance.cwe.join('; ') : guidance.cwe ?? '',
-          Array.isArray(guidance.category) ? guidance.category.join('; ') : guidance.category ?? '',
-          Array.isArray(guidance.technology) ? guidance.technology.join('; ') : guidance.technology ?? '',
+          Array.isArray(guidance.category)
+            ? guidance.category.join('; ')
+            : guidance.category ?? '',
+          Array.isArray(guidance.technology)
+            ? guidance.technology.join('; ')
+            : guidance.technology ?? '',
           guidance.fix ?? '',
         ]
       }),
     ]
 
-    const csv = rows
-      .map((row) => row.map(csvCell).join(','))
-      .join('\r\n')
+    const csv = rows.map((row) => row.map(csvCell).join(',')).join('\r\n')
     const blob = new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
@@ -646,11 +832,12 @@ function App() {
   function exportFindingsPdf() {
     if (!hasScanned) return
 
-    const severityCounts = (['Critical', 'High', 'Medium', 'Low', 'Info'] as Severity[])
-      .map((severity) => ({
-        severity,
-        count: findings.filter((finding) => finding.severity === severity).length,
-      }))
+    const severityCounts = (
+      ['Critical', 'High', 'Medium', 'Low', 'Info'] as Severity[]
+    ).map((severity) => ({
+      severity,
+      count: findings.filter((finding) => finding.severity === severity).length,
+    }))
 
     const owaspReportRows = [
       ...OWASP_TOP_10_ORDER.map((id) => ({
@@ -663,46 +850,60 @@ function App() {
     ]
 
     const findingSections = findings.length
-      ? findings.map((finding, index) => {
-          const plan = getRemediationPlan(finding)
-          const guidance = getRemediationGuidance(finding)
+      ? findings
+          .map((finding, index) => {
+            const plan = getRemediationPlan(finding)
+            const guidance = getRemediationGuidance(finding)
+            const risk = getFindingRisk(finding)
 
-          const sourceLines = finding.sourceCode?.length
-            ? finding.sourceCode.map((sourceLine) => `
+            const sourceLines = finding.sourceCode?.length
+              ? finding.sourceCode
+                  .map(
+                    (sourceLine) => `
                 <div class="source-line ${sourceLine.line === finding.line ? 'highlight' : ''}">
                   <span class="line-number">${sourceLine.line}</span>
                   <code>${escapeReportText(sourceLine.text || ' ')}</code>
                   ${sourceLine.line === finding.line ? '<span class="line-note">FLAGGED LINE</span>' : ''}
                 </div>
-              `).join('')
-            : '<p class="muted">Source excerpt was not provided by the scanner for this finding.</p>'
+              `,
+                  )
+                  .join('')
+              : '<p class="muted">Source excerpt was not provided by the scanner for this finding.</p>'
 
-          const metadataRows: Array<[string, unknown]> = [
-            ['OWASP Top 10:2021', getOwaspBadgeLabel(finding.owaspCategory)],
-            ['CWE', guidance.cwe],
-            ['Category', guidance.category],
-            ['Technology', guidance.technology],
-          ]
-          const metadataHtml = metadataRows
-            .filter(([, value]) => value !== undefined && value !== null)
-            .map(([label, value]) => `
+            const metadataRows: Array<[string, unknown]> = [
+              ['Risk Triage Score', `${risk.score}/100 (${risk.band})`],
+              ['OWASP Top 10:2021', getOwaspBadgeLabel(finding.owaspCategory)],
+              ['CWE', guidance.cwe],
+              ['Category', guidance.category],
+              ['Technology', guidance.technology],
+            ]
+            const metadataHtml = metadataRows
+              .filter(([, value]) => value !== undefined && value !== null)
+              .map(
+                ([label, value]) => `
               <div class="meta-item">
                 <span class="meta-label">${escapeReportText(label)}</span>
                 <strong>${escapeReportText(Array.isArray(value) ? value.join(', ') : String(value))}</strong>
               </div>
-            `).join('')
+            `,
+              )
+              .join('')
 
-          const referencesHtml = guidance.references.length
-            ? `<h3>Security references</h3><ul class="reference-list">${guidance.references.map((reference) =>
-                `<li><a href="${escapeReportText(reference)}">${escapeReportText(reference)}</a></li>`
-              ).join('')}</ul>`
-            : ''
+            const referencesHtml = guidance.references.length
+              ? `<h3>Security references</h3><ul class="reference-list">${guidance.references
+                  .map(
+                    (reference) =>
+                      `<li><a href="${escapeReportText(reference)}">${escapeReportText(reference)}</a></li>`,
+                  )
+                  .join('')}</ul>`
+              : ''
 
-          return `
+            return `
             <section class="finding-detail ${index > 0 ? 'new-page' : ''}">
               <div class="detail-topline">
                 <span class="section-kicker">FINDING ${String(index + 1).padStart(2, '0')} / ${String(findings.length).padStart(2, '0')}</span>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <span class="severity" style="background:#f5f3ff;border-color:#ddd6fe;color:#4c1d95">Risk ${risk.score}/100 (${escapeReportText(risk.band)})</span>
                   <span class="severity" style="background:#eef2ff;border-color:#c7d2fe;color:#3730a3">${escapeReportText(getOwaspBadgeLabel(finding.owaspCategory))}</span>
                   <span class="severity severity-${finding.severity.toLowerCase()}">${escapeReportText(finding.severity)} severity</span>
                 </div>
@@ -749,12 +950,15 @@ function App() {
               ${referencesHtml}
             </section>
           `
-        }).join('')
+          })
+          .join('')
       : '<div class="empty-state"><h2>No findings reported</h2><p>Semgrep returned no findings for this scan. This does not guarantee that the repository is free of security vulnerabilities.</p></div>'
 
     const reportWindow = window.open('', '_blank')
     if (!reportWindow) {
-      setScanError('The report window was blocked. Allow pop-ups for this page, then try Download PDF report again.')
+      setScanError(
+        'The report window was blocked. Allow pop-ups for this page, then try Download PDF report again.',
+      )
       return
     }
 
@@ -888,13 +1092,19 @@ function App() {
             <div class="eyebrow">AUTOMATED CODE SECURITY REVIEW</div>
             <h1>Security Assessment Report</h1>
             <p class="muted">A structured summary of potential security issues identified during static analysis.</p>
-            <div class="repo-box"><span class="repo-label">SCANNED REPOSITORY</span><strong>${escapeReportText(scannedRepository)}</strong><br><span class="muted">Scan time: ${escapeReportText(lastScan || 'Not available')}</span></div>
+            <div class="repo-box"><span class="repo-label">SCANNED REPOSITORY</span><strong>${escapeReportText(scannedRepository)}</strong><br><span class="muted">Scan time: ${escapeReportText(lastScan || 'Not available')} · Triage Risk Score: <strong>${repositoryRisk.score}/100 (${escapeReportText(repositoryRisk.band)})</strong></span></div>
           </div>
 
           <div class="eyebrow">SCAN AT A GLANCE</div>
           <div class="summary-grid">
             <div class="summary-card total"><span class="card-label">Total findings</span><strong>${findings.length}</strong></div>
-            ${severityCounts.filter((item) => item.severity !== 'Info').map((item) => `<div class="summary-card"><span class="card-label">${item.severity} severity</span><strong>${item.count}</strong></div>`).join('')}
+            ${severityCounts
+              .filter((item) => item.severity !== 'Info')
+              .map(
+                (item) =>
+                  `<div class="summary-card"><span class="card-label">${item.severity} severity</span><strong>${item.count}</strong></div>`,
+              )
+              .join('')}
           </div>
 
           <h2>Severity distribution</h2>
@@ -903,15 +1113,19 @@ function App() {
             <tbody>${severityCounts.map((item) => `<tr><td>${item.severity}</td><td>${item.count}</td></tr>`).join('')}</tbody>
           </table>
 
-          ${owaspReportRows.length > 0 ? `
+          ${
+            owaspReportRows.length > 0
+              ? `
             <h2>OWASP Top 10:2021 distribution</h2>
             <table class="severity-table">
               <thead><tr><th>OWASP Top 10:2021 Category</th><th>Findings</th></tr></thead>
               <tbody>${owaspReportRows.map((item) => `<tr><td>${escapeReportText(item.category)}</td><td>${item.count}</td></tr>`).join('')}</tbody>
             </table>
-          ` : ''}
+          `
+              : ''
+          }
 
-          <div class="cover-note"><strong>How to read this report</strong><br>Semgrep matches code against security rules. Each result is a potential issue that should be reviewed in context; it is not automatically proof of an exploitable vulnerability.</div>
+          <div class="cover-note"><strong>How to read this report</strong><br>Semgrep matches code against security rules, and SentinelAI computes an automated risk triage score (0–100) from severity and OWASP/CWE context. Each result is a potential issue that should be reviewed in context; it is not automatically proof of an exploitable vulnerability.</div>
           <footer class="report-footer"><span>SentinelAI · Intelligent Application Security</span><span>Generated ${escapeReportText(lastScan || '')}</span></footer>
           <p class="muted no-print" style="font-size:10px;margin-top:18px">In the print dialog, select <strong>Save as PDF</strong>. For best results, enable background graphics if available.</p>
         </section>
@@ -987,8 +1201,8 @@ function App() {
             <div className="eyebrow">YOUR SECURITY COMMAND CENTER</div>
             <h1>Security overview</h1>
             <p>
-              Find vulnerabilities before they become problems.
-              Keep your code secure with intelligent analysis.
+              Find vulnerabilities before they become problems. Keep your code
+              secure with intelligent analysis.
             </p>
           </div>
 
@@ -999,9 +1213,7 @@ function App() {
 
         <section className="hero-card" id="repository">
           <div className="hero-content">
-            <div className="hero-tag">
-              ◈ &nbsp; REPOSITORY ANALYSIS
-            </div>
+            <div className="hero-tag">◈ &nbsp; REPOSITORY ANALYSIS</div>
 
             <h2>
               Secure your code.
@@ -1010,8 +1222,8 @@ function App() {
             </h2>
 
             <p>
-              Enter a public GitHub repository URL to scan its code
-              using the SentinelAI backend and Semgrep.
+              Enter a public GitHub repository URL to scan its code using the
+              SentinelAI backend and Semgrep.
             </p>
 
             <form
@@ -1072,8 +1284,8 @@ function App() {
           <div className="demo-notice" role="status">
             <strong>Scan in progress</strong>
             <p>
-              Downloading the repository and running Semgrep. This may
-              take a little time.
+              Downloading the repository and running Semgrep. This may take a
+              little time.
             </p>
           </div>
         )}
@@ -1110,15 +1322,17 @@ function App() {
 
           <article className="stat-card">
             <div className="stat-top">
-              <span>Critical risks</span>
+              <span>Risk score</span>
               <span className="stat-icon red">!</span>
             </div>
 
             <div className="stat-number">
-              {hasScanned ? criticalCount : '—'}
+              {hasScanned ? `${repositoryRisk.score}/100` : '—'}
             </div>
             <p>
-              {hasScanned ? 'Critical severity findings' : 'Awaiting scan'}
+              {hasScanned
+                ? `${repositoryRisk.band} triage risk · ${criticalCount} critical`
+                : 'Awaiting scan'}
             </p>
           </article>
 
@@ -1161,50 +1375,119 @@ function App() {
               border: '1px solid rgba(148, 163, 184, 0.22)',
               borderRadius: '18px',
               padding: '22px',
-              background: 'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
+              background:
+                'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
               minWidth: 0,
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'flex-start', marginBottom: '22px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: '12px',
+                alignItems: 'flex-start',
+                marginBottom: '22px',
+              }}
+            >
               <div>
-                <h2 style={{ margin: '0 0 6px', fontSize: '18px' }}>Severity distribution</h2>
+                <h2 style={{ margin: '0 0 6px', fontSize: '18px' }}>
+                  Severity distribution
+                </h2>
                 <p style={{ margin: 0, opacity: 0.7, fontSize: '13px' }}>
-                  {hasScanned ? 'Breakdown of findings from the latest scan' : 'Run a scan to populate the chart'}
+                  {hasScanned
+                    ? 'Breakdown of findings from the latest scan'
+                    : 'Run a scan to populate the chart'}
                 </p>
               </div>
               <span style={{ fontSize: '12px', opacity: 0.7, whiteSpace: 'nowrap' }}>
                 {hasScanned ? `${findings.length} total` : 'No data'}
               </span>
             </div>
-            {(['Critical', 'High', 'Medium', 'Low', 'Info'] as Severity[]).map((severity) => {
-              const count = findings.filter((finding) => finding.severity === severity).length
-              const percentage = findings.length ? Math.round((count / findings.length) * 100) : 0
-              const fill = severity === 'Critical'
-                ? '#f43f5e'
-                : severity === 'High'
-                  ? '#fb7185'
-                  : severity === 'Medium'
-                    ? '#fbbf24'
-                    : severity === 'Low'
-                      ? '#38bdf8'
-                      : '#a5b4fc'
-              return (
-                <div key={severity} style={{ marginBottom: '17px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', fontSize: '13px', marginBottom: '7px' }}>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '9px' }}>
-                      <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: fill, display: 'inline-block' }} />
-                      {severity}
-                    </span>
-                    <span style={{ opacity: 0.82, fontVariantNumeric: 'tabular-nums' }}>{hasScanned ? `${count} · ${percentage}%` : '—'}</span>
+            {(['Critical', 'High', 'Medium', 'Low', 'Info'] as Severity[]).map(
+              (severity) => {
+                const count = findings.filter(
+                  (finding) => finding.severity === severity,
+                ).length
+                const percentage = findings.length
+                  ? Math.round((count / findings.length) * 100)
+                  : 0
+                const fill =
+                  severity === 'Critical'
+                    ? '#f43f5e'
+                    : severity === 'High'
+                      ? '#fb7185'
+                      : severity === 'Medium'
+                        ? '#fbbf24'
+                        : severity === 'Low'
+                          ? '#38bdf8'
+                          : '#a5b4fc'
+                return (
+                  <div key={severity} style={{ marginBottom: '17px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        fontSize: '13px',
+                        marginBottom: '7px',
+                      }}
+                    >
+                      <span
+                        style={{ display: 'flex', alignItems: 'center', gap: '9px' }}
+                      >
+                        <span
+                          style={{
+                            width: '8px',
+                            height: '8px',
+                            borderRadius: '50%',
+                            background: fill,
+                            display: 'inline-block',
+                          }}
+                        />
+                        {severity}
+                      </span>
+                      <span
+                        style={{
+                          opacity: 0.82,
+                          fontVariantNumeric: 'tabular-nums',
+                        }}
+                      >
+                        {hasScanned ? `${count} · ${percentage}%` : '—'}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        height: '8px',
+                        borderRadius: '999px',
+                        background: 'rgba(148, 163, 184, 0.13)',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          height: '100%',
+                          width: `${hasScanned ? percentage : 0}%`,
+                          minWidth: hasScanned && count > 0 ? '4px' : 0,
+                          borderRadius: '999px',
+                          background: fill,
+                          transition: 'width 350ms ease',
+                        }}
+                      />
+                    </div>
                   </div>
-                  <div style={{ height: '8px', borderRadius: '999px', background: 'rgba(148, 163, 184, 0.13)', overflow: 'hidden' }}>
-                    <div style={{ height: '100%', width: `${hasScanned ? percentage : 0}%`, minWidth: hasScanned && count > 0 ? '4px' : 0, borderRadius: '999px', background: fill, transition: 'width 350ms ease' }} />
-                  </div>
-                </div>
-              )
-            })}
-            <p style={{ margin: '22px 0 0', fontSize: '11px', lineHeight: 1.5, opacity: 0.6 }}>
-              Severity is based on Semgrep rule metadata as normalized by SentinelAI; review findings in context before prioritizing fixes.
+                )
+              },
+            )}
+            <p
+              style={{
+                margin: '22px 0 0',
+                fontSize: '11px',
+                lineHeight: 1.5,
+                opacity: 0.6,
+              }}
+            >
+              Severity is based on Semgrep rule metadata as normalized by
+              SentinelAI; review findings in context before prioritizing fixes.
             </p>
           </article>
 
@@ -1213,28 +1496,121 @@ function App() {
               border: '1px solid rgba(148, 163, 184, 0.22)',
               borderRadius: '18px',
               padding: '22px',
-              background: 'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
+              background:
+                'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
               minWidth: 0,
             }}
           >
-            <h2 style={{ margin: '0 0 6px', fontSize: '18px' }}>Risk overview</h2>
-            <p style={{ margin: '0 0 20px', opacity: 0.7, fontSize: '13px' }}>Quick prioritization guide for this scan</p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'baseline',
+                gap: '8px',
+              }}
+            >
+              <h2 style={{ margin: '0 0 6px', fontSize: '18px' }}>Risk overview</h2>
+              {hasScanned && (
+                <span
+                  style={{
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    color: getRiskColor(repositoryRisk.band),
+                  }}
+                >
+                  {repositoryRisk.score}/100 ({repositoryRisk.band})
+                </span>
+              )}
+            </div>
+            <p style={{ margin: '0 0 20px', opacity: 0.7, fontSize: '13px' }}>
+              Automated triage score &amp; prioritization guide
+            </p>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: '10px',
+              }}
+            >
               {[
-                { label: 'Critical', count: findings.filter((finding) => finding.severity === 'Critical').length, note: 'Address immediately', color: '#f43f5e' },
-                { label: 'High', count: findings.filter((finding) => finding.severity === 'High').length, note: 'Prioritize next', color: '#fb7185' },
-                { label: 'Medium', count: findings.filter((finding) => finding.severity === 'Medium').length, note: 'Plan a fix', color: '#fbbf24' },
-                { label: 'Low / Info', count: findings.filter((finding) => finding.severity === 'Low' || finding.severity === 'Info').length, note: 'Review in context', color: '#38bdf8' },
+                {
+                  label: 'Critical',
+                  count: findings.filter((finding) => finding.severity === 'Critical')
+                    .length,
+                  note: 'Address immediately',
+                  color: '#f43f5e',
+                },
+                {
+                  label: 'High',
+                  count: findings.filter((finding) => finding.severity === 'High')
+                    .length,
+                  note: 'Prioritize next',
+                  color: '#fb7185',
+                },
+                {
+                  label: 'Medium',
+                  count: findings.filter((finding) => finding.severity === 'Medium')
+                    .length,
+                  note: 'Plan a fix',
+                  color: '#fbbf24',
+                },
+                {
+                  label: 'Low / Info',
+                  count: findings.filter(
+                    (finding) =>
+                      finding.severity === 'Low' || finding.severity === 'Info',
+                  ).length,
+                  note: 'Review in context',
+                  color: '#38bdf8',
+                },
               ].map((item) => (
-                <div key={item.label} style={{ border: '1px solid rgba(148, 163, 184, 0.18)', borderRadius: '12px', padding: '13px', background: 'rgba(148, 163, 184, 0.045)' }}>
-                  <div style={{ color: item.color, fontSize: '11px', fontWeight: 700, marginBottom: '7px' }}>{item.label}</div>
-                  <div style={{ fontSize: '27px', lineHeight: 1.1, fontWeight: 750, marginBottom: '7px' }}>{hasScanned ? item.count : '—'}</div>
-                  <div style={{ fontSize: '11px', opacity: 0.65, lineHeight: 1.4 }}>{item.note}</div>
+                <div
+                  key={item.label}
+                  style={{
+                    border: '1px solid rgba(148, 163, 184, 0.18)',
+                    borderRadius: '12px',
+                    padding: '13px',
+                    background: 'rgba(148, 163, 184, 0.045)',
+                  }}
+                >
+                  <div
+                    style={{
+                      color: item.color,
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      marginBottom: '7px',
+                    }}
+                  >
+                    {item.label}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '27px',
+                      lineHeight: 1.1,
+                      fontWeight: 750,
+                      marginBottom: '7px',
+                    }}
+                  >
+                    {hasScanned ? item.count : '—'}
+                  </div>
+                  <div style={{ fontSize: '11px', opacity: 0.65, lineHeight: 1.4 }}>
+                    {item.note}
+                  </div>
                 </div>
               ))}
             </div>
-            <div style={{ marginTop: '16px', padding: '13px 14px', borderRadius: '12px', background: 'rgba(99, 102, 241, 0.10)', border: '1px solid rgba(129, 140, 248, 0.2)' }}>
-              <div style={{ fontSize: '11px', opacity: 0.7, marginBottom: '5px' }}>Next action</div>
+            <div
+              style={{
+                marginTop: '16px',
+                padding: '13px 14px',
+                borderRadius: '12px',
+                background: 'rgba(99, 102, 241, 0.10)',
+                border: '1px solid rgba(129, 140, 248, 0.2)',
+              }}
+            >
+              <div style={{ fontSize: '11px', opacity: 0.7, marginBottom: '5px' }}>
+                Next action
+              </div>
               <div style={{ fontSize: '13px', fontWeight: 650, lineHeight: 1.5 }}>
                 {!hasScanned
                   ? 'Scan a repository to see recommended priorities.'
@@ -1246,6 +1622,19 @@ function App() {
                         ? 'Review High-severity findings and confirm exploitability.'
                         : 'Review each finding and address issues based on code context and impact.'}
               </div>
+              {hasScanned && (
+                <p
+                  style={{
+                    margin: '8px 0 0',
+                    fontSize: '11px',
+                    opacity: 0.65,
+                    lineHeight: 1.4,
+                  }}
+                >
+                  Score reflects automated severity + OWASP/CWE triage weights, not
+                  confirmed exploitability.
+                </p>
+              )}
             </div>
           </article>
         </section>
@@ -1257,13 +1646,25 @@ function App() {
             borderRadius: '18px',
             padding: '22px',
             margin: '0 0 28px',
-            background: 'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
+            background:
+              'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '16px' }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'flex-start',
+              gap: '12px',
+              flexWrap: 'wrap',
+              marginBottom: '16px',
+            }}
+          >
             <div>
               <div className="eyebrow">OWASP TOP 10:2021 MAPPING</div>
-              <h2 style={{ margin: '6px 0 4px', fontSize: '18px' }}>OWASP Top 10 breakdown</h2>
+              <h2 style={{ margin: '6px 0 4px', fontSize: '18px' }}>
+                OWASP Top 10 breakdown
+              </h2>
               <p style={{ margin: 0, opacity: 0.7, fontSize: '13px' }}>
                 {hasScanned
                   ? 'Categories mapped from Semgrep metadata and CWE classification.'
@@ -1290,11 +1691,21 @@ function App() {
           </div>
 
           {!hasScanned ? (
-            <p style={{ margin: 0, fontSize: '13px', opacity: 0.7 }}>Awaiting scan results.</p>
+            <p style={{ margin: 0, fontSize: '13px', opacity: 0.7 }}>
+              Awaiting scan results.
+            </p>
           ) : findings.length === 0 ? (
-            <p style={{ margin: 0, fontSize: '13px', opacity: 0.7 }}>No findings returned for this scan.</p>
+            <p style={{ margin: 0, fontSize: '13px', opacity: 0.7 }}>
+              No findings returned for this scan.
+            </p>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '10px' }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                gap: '10px',
+              }}
+            >
               {owaspSummary.map((item) => {
                 const isSelected = owaspFilter === item.key
                 return (
@@ -1316,7 +1727,14 @@ function App() {
                       cursor: 'pointer',
                     }}
                   >
-                    <div style={{ fontSize: '11px', fontWeight: 700, color: '#a5b4fc', marginBottom: '4px' }}>
+                    <div
+                      style={{
+                        fontSize: '11px',
+                        fontWeight: 700,
+                        color: '#a5b4fc',
+                        marginBottom: '4px',
+                      }}
+                    >
                       {item.id}
                     </div>
                     <div style={{ fontSize: '13px', fontWeight: 650, marginBottom: '8px' }}>
@@ -1331,22 +1749,33 @@ function App() {
               {unmappedOwaspCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => setOwaspFilter(owaspFilter === 'UNMAPPED' ? 'All' : 'UNMAPPED')}
+                  onClick={() =>
+                    setOwaspFilter(owaspFilter === 'UNMAPPED' ? 'All' : 'UNMAPPED')
+                  }
                   style={{
                     textAlign: 'left',
                     padding: '13px 14px',
                     borderRadius: '12px',
-                    border: owaspFilter === 'UNMAPPED'
-                      ? '1px solid rgba(148, 163, 184, 0.7)'
-                      : '1px solid rgba(148, 163, 184, 0.18)',
-                    background: owaspFilter === 'UNMAPPED'
-                      ? 'rgba(148, 163, 184, 0.16)'
-                      : 'rgba(148, 163, 184, 0.03)',
+                    border:
+                      owaspFilter === 'UNMAPPED'
+                        ? '1px solid rgba(148, 163, 184, 0.7)'
+                        : '1px solid rgba(148, 163, 184, 0.18)',
+                    background:
+                      owaspFilter === 'UNMAPPED'
+                        ? 'rgba(148, 163, 184, 0.16)'
+                        : 'rgba(148, 163, 184, 0.03)',
                     color: 'inherit',
                     cursor: 'pointer',
                   }}
                 >
-                  <div style={{ fontSize: '11px', fontWeight: 700, opacity: 0.75, marginBottom: '4px' }}>
+                  <div
+                    style={{
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      opacity: 0.75,
+                      marginBottom: '4px',
+                    }}
+                  >
                     UNMAPPED
                   </div>
                   <div style={{ fontSize: '13px', fontWeight: 650, marginBottom: '8px' }}>
@@ -1518,6 +1947,7 @@ function App() {
                     font: 'inherit',
                   }}
                 >
+                  <option value="risk-desc">Sort: Highest risk score</option>
                   <option value="severity-desc">Sort: Highest severity</option>
                   <option value="severity-asc">Sort: Lowest severity</option>
                   <option value="file-asc">Sort: File A–Z</option>
@@ -1530,7 +1960,7 @@ function App() {
                     setSearchTerm('')
                     setSeverityFilter('All')
                     setOwaspFilter('All')
-                    setSortOrder('severity-desc')
+                    setSortOrder('risk-desc')
                   }}
                   style={{
                     padding: '12px 14px',
@@ -1556,7 +1986,11 @@ function App() {
                 }}
               >
                 Showing {filteredFindings.length} of {findings.length} finding(s)
-                {(searchTerm.trim() || severityFilter !== 'All' || owaspFilter !== 'All') ? ' · Filters active' : ''}
+                {(searchTerm.trim() ||
+                  severityFilter !== 'All' ||
+                  owaspFilter !== 'All')
+                  ? ' · Filters active'
+                  : ''}
               </div>
             </>
           )}
@@ -1566,15 +2000,13 @@ function App() {
               <span>FINDING</span>
               <span>FILE LOCATION</span>
               <span>SEVERITY</span>
-              <span>STATUS</span>
+              <span>RISK / STATUS</span>
             </div>
 
             {!hasScanned && (
               <div className="empty-findings">
                 <p>No scan results to display yet.</p>
-                <span>
-                  Enter a GitHub repository URL above to start a scan.
-                </span>
+                <span>Enter a GitHub repository URL above to start a scan.</span>
               </div>
             )}
 
@@ -1582,83 +2014,110 @@ function App() {
               <div className="empty-findings">
                 <p>No findings were returned by Semgrep.</p>
                 <span>
-                  This does not guarantee that the repository is free
-                  of security vulnerabilities.
+                  This does not guarantee that the repository is free of security
+                  vulnerabilities.
                 </span>
               </div>
             )}
 
-            {hasScanned && findings.length > 0 && filteredFindings.length === 0 && (
-              <div className="empty-findings">
-                <p>No findings match your filters.</p>
-                <span>Try another search term, OWASP category, or severity.</span>
-              </div>
-            )}
-
-            {filteredFindings.map((finding, index) => (
-              <article
-                className="finding-row"
-                key={`${finding.ruleId}-${finding.file}-${finding.line}-${index}`}
-                role="button"
-                tabIndex={0}
-                aria-label={`View details for ${finding.ruleId}`}
-                onClick={() => setSelectedFinding(finding)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault()
-                    setSelectedFinding(finding)
-                  }
-                }}
-                style={{ cursor: 'pointer' }}
-              >
-                <div className="finding-title">
-                  <div
-                    className={`finding-symbol ${finding.severity.toLowerCase()}`}
-                  >
-                    !
-                  </div>
-
-                  <div>
-                    <strong>{finding.ruleId}</strong>
-                    <div style={{ marginTop: '4px', marginBottom: '4px' }}>
-                      <span
-                        style={{
-                          display: 'inline-block',
-                          padding: '2px 8px',
-                          borderRadius: '999px',
-                          fontSize: '11px',
-                          fontWeight: 600,
-                          background: finding.owaspCategory
-                            ? 'rgba(99, 102, 241, 0.16)'
-                            : 'rgba(148, 163, 184, 0.12)',
-                          border: finding.owaspCategory
-                            ? '1px solid rgba(129, 140, 248, 0.45)'
-                            : '1px solid rgba(148, 163, 184, 0.25)',
-                          color: finding.owaspCategory ? '#c7d2fe' : '#94a3b8',
-                        }}
-                      >
-                        {getOwaspBadgeLabel(finding.owaspCategory)}
-                      </span>
-                    </div>
-                    <p>{finding.message}</p>
-                  </div>
-                </div>
-
-                <code>
-                  {finding.file}:{finding.line}
-                </code>
-
-                <div>
-                  <span
-                    className={`severity ${finding.severity.toLowerCase()}`}
-                  >
-                    {finding.severity}
+            {hasScanned &&
+              findings.length > 0 &&
+              filteredFindings.length === 0 && (
+                <div className="empty-findings">
+                  <p>No findings match your filters.</p>
+                  <span>
+                    Try another search term, OWASP category, or severity.
                   </span>
                 </div>
+              )}
 
-                <span className="status-label">Detected</span>
-              </article>
-            ))}
+            {filteredFindings.map((finding, index) => {
+              const risk = getFindingRisk(finding)
+              return (
+                <article
+                  className="finding-row"
+                  key={`${finding.ruleId}-${finding.file}-${finding.line}-${index}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`View details for ${finding.ruleId}`}
+                  onClick={() => setSelectedFinding(finding)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      setSelectedFinding(finding)
+                    }
+                  }}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <div className="finding-title">
+                    <div
+                      className={`finding-symbol ${finding.severity.toLowerCase()}`}
+                    >
+                      !
+                    </div>
+
+                    <div>
+                      <strong>{finding.ruleId}</strong>
+                      <div
+                        style={{
+                          marginTop: '4px',
+                          marginBottom: '4px',
+                          display: 'flex',
+                          gap: '6px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            fontSize: '11px',
+                            fontWeight: 600,
+                            background: finding.owaspCategory
+                              ? 'rgba(99, 102, 241, 0.16)'
+                              : 'rgba(148, 163, 184, 0.12)',
+                            border: finding.owaspCategory
+                              ? '1px solid rgba(129, 140, 248, 0.45)'
+                              : '1px solid rgba(148, 163, 184, 0.25)',
+                            color: finding.owaspCategory ? '#c7d2fe' : '#94a3b8',
+                          }}
+                        >
+                          {getOwaspBadgeLabel(finding.owaspCategory)}
+                        </span>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '2px 8px',
+                            borderRadius: '999px',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                            background: 'rgba(15, 23, 42, 0.7)',
+                            border: '1px solid rgba(148, 163, 184, 0.28)',
+                            color: getRiskColor(risk.band),
+                          }}
+                        >
+                          Risk {risk.score} · {risk.band}
+                        </span>
+                      </div>
+                      <p>{finding.message}</p>
+                    </div>
+                  </div>
+
+                  <code>
+                    {finding.file}:{finding.line}
+                  </code>
+
+                  <div>
+                    <span className={`severity ${finding.severity.toLowerCase()}`}>
+                      {finding.severity}
+                    </span>
+                  </div>
+
+                  <span className="status-label">Detected · {risk.score}/100</span>
+                </article>
+              )
+            })}
           </div>
 
           <div className="table-footer">
@@ -1667,253 +2126,343 @@ function App() {
                 ? `Showing ${filteredFindings.length} of ${findings.length} finding(s)`
                 : 'No scan performed'}
             </span>
-            <span>
-              Findings are provided by Semgrep OSS.
-            </span>
+            <span>Findings are provided by Semgrep OSS.</span>
           </div>
 
-          {selectedFinding && (
-            <section
-              className="finding-detail-panel"
-              aria-labelledby="finding-detail-title"
-              style={{
-                marginTop: '20px',
-                padding: 'clamp(16px, 3vw, 28px)',
-                border: '1px solid rgba(148, 163, 184, 0.3)',
-                borderRadius: '14px',
-                background: 'rgba(15, 23, 42, 0.55)',
-                boxSizing: 'border-box',
-                width: '100%',
-                maxWidth: '100%',
-                minWidth: 0,
-                textAlign: 'left',
-                overflowWrap: 'anywhere',
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'flex-start',
-                  gap: '16px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div>
-                  <p className="eyebrow">VULNERABILITY DETAILS</p>
-                  <h2 id="finding-detail-title">{selectedFinding.ruleId}</h2>
-                  <div style={{ marginTop: '8px' }}>
-                    <span
-                      style={{
-                        display: 'inline-block',
-                        padding: '3px 10px',
-                        borderRadius: '999px',
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        background: selectedFinding.owaspCategory
-                          ? 'rgba(99, 102, 241, 0.18)'
-                          : 'rgba(148, 163, 184, 0.14)',
-                        border: selectedFinding.owaspCategory
-                          ? '1px solid rgba(129, 140, 248, 0.5)'
-                          : '1px solid rgba(148, 163, 184, 0.28)',
-                        color: selectedFinding.owaspCategory ? '#c7d2fe' : '#94a3b8',
-                      }}
-                    >
-                      OWASP Top 10:2021 · {getOwaspBadgeLabel(selectedFinding.owaspCategory)}
-                    </span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedFinding(null)}
-                  aria-label="Close vulnerability details"
+          {selectedFinding &&
+            (() => {
+              const selectedRisk = getFindingRisk(selectedFinding)
+              return (
+                <section
+                  className="finding-detail-panel"
+                  aria-labelledby="finding-detail-title"
                   style={{
-                    padding: '8px 12px',
-                    borderRadius: '8px',
+                    marginTop: '20px',
+                    padding: 'clamp(16px, 3vw, 28px)',
                     border: '1px solid rgba(148, 163, 184, 0.3)',
-                    background: 'transparent',
-                    color: 'inherit',
-                    cursor: 'pointer',
+                    borderRadius: '14px',
+                    background: 'rgba(15, 23, 42, 0.55)',
+                    boxSizing: 'border-box',
+                    width: '100%',
+                    maxWidth: '100%',
+                    minWidth: 0,
+                    textAlign: 'left',
+                    overflowWrap: 'anywhere',
                   }}
                 >
-                  Close ✕
-                </button>
-              </div>
-
-              <p style={{ lineHeight: 1.7, textAlign: 'left', overflowWrap: 'anywhere' }}>
-                {selectedFinding.message}
-              </p>
-
-              <div
-                style={{
-                  display: 'grid',
-                  gap: '20px',
-                  marginTop: '18px',
-                  width: '100%',
-                  minWidth: 0,
-                  textAlign: 'left',
-                }}
-              >
-                <div>
-                  <strong>Severity</strong>
-                  <p>{selectedFinding.severity}</p>
-                </div>
-                <div>
-                  <strong>OWASP Top 10:2021</strong>
-                  <p>{getOwaspBadgeLabel(selectedFinding.owaspCategory)}</p>
-                </div>
-                <div>
-                  <strong>Affected location</strong>
-                  <p>
-                    <code>{selectedFinding.file}:{selectedFinding.line}</code>
-                  </p>
-                </div>
-                <div style={{ width: '100%', maxWidth: '100%', minWidth: 0, textAlign: 'left' }}>
-                  <strong>Affected source code</strong>
-                  <p style={{ lineHeight: 1.6, opacity: 0.85, overflowWrap: 'anywhere', textAlign: 'left' }}>
-                    {selectedFinding.sourceCode && selectedFinding.sourceCode.length > 0
-                      ? `Showing source lines around line ${selectedFinding.line}. The highlighted line is the location reported by Semgrep.`
-                      : 'Source excerpt was not returned by the backend. Update the backend to include sourceCode in each finding.'}
-                  </p>
-                  {selectedFinding.sourceCode && selectedFinding.sourceCode.length > 0 && (
-                    <pre
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'flex-start',
+                      gap: '16px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div>
+                      <p className="eyebrow">VULNERABILITY DETAILS</p>
+                      <h2 id="finding-detail-title">{selectedFinding.ruleId}</h2>
+                      <div
+                        style={{
+                          marginTop: '8px',
+                          display: 'flex',
+                          gap: '8px',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '3px 10px',
+                            borderRadius: '999px',
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            background: selectedFinding.owaspCategory
+                              ? 'rgba(99, 102, 241, 0.18)'
+                              : 'rgba(148, 163, 184, 0.14)',
+                            border: selectedFinding.owaspCategory
+                              ? '1px solid rgba(129, 140, 248, 0.5)'
+                              : '1px solid rgba(148, 163, 184, 0.28)',
+                            color: selectedFinding.owaspCategory
+                              ? '#c7d2fe'
+                              : '#94a3b8',
+                          }}
+                        >
+                          OWASP Top 10:2021 ·{' '}
+                          {getOwaspBadgeLabel(selectedFinding.owaspCategory)}
+                        </span>
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '3px 10px',
+                            borderRadius: '999px',
+                            fontSize: '12px',
+                            fontWeight: 700,
+                            background: 'rgba(15, 23, 42, 0.7)',
+                            border: '1px solid rgba(148, 163, 184, 0.3)',
+                            color: getRiskColor(selectedRisk.band),
+                          }}
+                        >
+                          Triage Risk: {selectedRisk.score}/100 ({selectedRisk.band})
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFinding(null)}
+                      aria-label="Close vulnerability details"
                       style={{
-                        display: 'block',
-                        boxSizing: 'border-box',
+                        padding: '8px 12px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(148, 163, 184, 0.3)',
+                        background: 'transparent',
+                        color: 'inherit',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Close ✕
+                    </button>
+                  </div>
+
+                  <p
+                    style={{
+                      lineHeight: 1.7,
+                      textAlign: 'left',
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    {selectedFinding.message}
+                  </p>
+
+                  <div
+                    style={{
+                      display: 'grid',
+                      gap: '20px',
+                      marginTop: '18px',
+                      width: '100%',
+                      minWidth: 0,
+                      textAlign: 'left',
+                    }}
+                  >
+                    <div>
+                      <strong>Severity</strong>
+                      <p>{selectedFinding.severity}</p>
+                    </div>
+                    <div>
+                      <strong>Risk triage score</strong>
+                      <p>
+                        {selectedRisk.score}/100 ({selectedRisk.band}) — automated
+                        prioritization estimate based on severity and OWASP/CWE
+                        context, not confirmed exploitability.
+                      </p>
+                    </div>
+                    <div>
+                      <strong>OWASP Top 10:2021</strong>
+                      <p>{getOwaspBadgeLabel(selectedFinding.owaspCategory)}</p>
+                    </div>
+                    <div>
+                      <strong>Affected location</strong>
+                      <p>
+                        <code>
+                          {selectedFinding.file}:{selectedFinding.line}
+                        </code>
+                      </p>
+                    </div>
+                    <div
+                      style={{
                         width: '100%',
                         maxWidth: '100%',
                         minWidth: 0,
-                        whiteSpace: 'pre-wrap',
-                        overflowWrap: 'anywhere',
-                        wordBreak: 'break-word',
-                        overflowX: 'auto',
-                        overflowY: 'auto',
-                        padding: '14px',
-                        borderRadius: '10px',
-                        border: '1px solid rgba(148, 163, 184, 0.25)',
-                        background: 'rgba(2, 6, 23, 0.8)',
-                        lineHeight: 1.65,
-                        fontSize: '0.82rem',
                         textAlign: 'left',
-                        margin: '10px 0 0',
                       }}
                     >
-                      <code>
-                        {selectedFinding.sourceCode.map((sourceLine) => (
-                          <div
-                            key={sourceLine.line}
+                      <strong>Affected source code</strong>
+                      <p
+                        style={{
+                          lineHeight: 1.6,
+                          opacity: 0.85,
+                          overflowWrap: 'anywhere',
+                          textAlign: 'left',
+                        }}
+                      >
+                        {selectedFinding.sourceCode &&
+                        selectedFinding.sourceCode.length > 0
+                          ? `Showing source lines around line ${selectedFinding.line}. The highlighted line is the location reported by Semgrep.`
+                          : 'Source excerpt was not returned by the backend. Update the backend to include sourceCode in each finding.'}
+                      </p>
+                      {selectedFinding.sourceCode &&
+                        selectedFinding.sourceCode.length > 0 && (
+                          <pre
                             style={{
                               display: 'block',
+                              boxSizing: 'border-box',
+                              width: '100%',
+                              maxWidth: '100%',
                               minWidth: 0,
+                              whiteSpace: 'pre-wrap',
                               overflowWrap: 'anywhere',
                               wordBreak: 'break-word',
-                              padding: '1px 8px',
-                              margin: '0 -8px',
-                              background: sourceLine.line === selectedFinding.line
-                                ? 'rgba(248, 113, 113, 0.2)'
-                                : 'transparent',
-                              borderLeft: sourceLine.line === selectedFinding.line
-                                ? '3px solid #f87171'
-                                : '3px solid transparent',
+                              overflowX: 'auto',
+                              overflowY: 'auto',
+                              padding: '14px',
+                              borderRadius: '10px',
+                              border: '1px solid rgba(148, 163, 184, 0.25)',
+                              background: 'rgba(2, 6, 23, 0.8)',
+                              lineHeight: 1.65,
+                              fontSize: '0.82rem',
+                              textAlign: 'left',
+                              margin: '10px 0 0',
                             }}
                           >
-                            <span style={{ display: 'inline-block', width: '48px', opacity: 0.6, userSelect: 'none' }}>
-                              {sourceLine.line}
-                            </span>
-                            {sourceLine.text || ' '}
-                            {sourceLine.line === selectedFinding.line ? '  ← finding location' : ''}
-                          </div>
-                        ))}
-                      </code>
-                    </pre>
-                  )}
-                </div>
-                <div>
-                  <strong>Why it matters</strong>
-                  <p style={{ lineHeight: 1.7 }}>
-                    {getRemediationPlan(selectedFinding).whyItMatters}
-                  </p>
-                </div>
-                <div>
-                  <strong>Recommended fix</strong>
-                  <p style={{ lineHeight: 1.7 }}>
-                    {getRemediationPlan(selectedFinding).title}
-                  </p>
-                  <ol style={{ lineHeight: 1.8, paddingLeft: '22px' }}>
-                    {getRemediationPlan(selectedFinding).steps.map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                  </ol>
-                </div>
-                <div>
-                  <strong>{getRemediationPlan(selectedFinding).exampleLabel}</strong>
-                  <pre
-                    style={{
-                      display: 'block',
-                      boxSizing: 'border-box',
-                      width: '100%',
-                      maxWidth: '100%',
-                      minWidth: 0,
-                      whiteSpace: 'pre-wrap',
-                      overflowWrap: 'anywhere',
-                      wordBreak: 'break-word',
-                      overflowX: 'auto',
-                      padding: '16px',
-                      borderRadius: '10px',
-                      border: '1px solid rgba(148, 163, 184, 0.25)',
-                      background: 'rgba(2, 6, 23, 0.65)',
-                      lineHeight: 1.6,
-                      fontSize: '0.9rem',
-                      textAlign: 'left',
-                      margin: '10px 0',
-                    }}
-                  >
-                    <code>{getRemediationPlan(selectedFinding).example}</code>
-                  </pre>
-                  <p style={{ lineHeight: 1.7, opacity: 0.85 }}>
-                    Example only: review the actual repository code and adapt this pattern to its language, framework, and intended behavior before applying it.
-                  </p>
-                </div>
-                <div>
-                  <strong>How to verify the fix</strong>
-                  <ul style={{ lineHeight: 1.8, paddingLeft: '22px' }}>
-                    {getRemediationPlan(selectedFinding).verification.map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                  </ul>
-                </div>
-                {(() => {
-                  const guidance = getRemediationGuidance(selectedFinding)
-                  const metadataItems: Array<[string, unknown]> = [
-                    ['OWASP Top 10:2021', getOwaspBadgeLabel(selectedFinding.owaspCategory)],
-                    ['CWE', guidance.cwe],
-                    ['Category', guidance.category],
-                    ['Technology', guidance.technology],
-                  ]
-                  const availableMetadata = metadataItems.filter(
-                    ([, value]) => value !== undefined && value !== null,
-                  )
-                  return availableMetadata.length > 0 || guidance.references.length > 0 ? (
-                    <div>
-                      <strong>Additional rule metadata</strong>
-                      {availableMetadata.map(([label, value]) => (
-                        <p key={label}>
-                          {label}: {Array.isArray(value) ? value.join(', ') : String(value)}
-                        </p>
-                      ))}
-                      {guidance.references.map((reference) => (
-                        <p key={reference}>
-                          <a href={reference} target="_blank" rel="noreferrer">
-                            {reference}
-                          </a>
-                        </p>
-                      ))}
+                            <code>
+                              {selectedFinding.sourceCode.map((sourceLine) => (
+                                <div
+                                  key={sourceLine.line}
+                                  style={{
+                                    display: 'block',
+                                    minWidth: 0,
+                                    overflowWrap: 'anywhere',
+                                    wordBreak: 'break-word',
+                                    padding: '1px 8px',
+                                    margin: '0 -8px',
+                                    background:
+                                      sourceLine.line === selectedFinding.line
+                                        ? 'rgba(248, 113, 113, 0.2)'
+                                        : 'transparent',
+                                    borderLeft:
+                                      sourceLine.line === selectedFinding.line
+                                        ? '3px solid #f87171'
+                                        : '3px solid transparent',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      width: '48px',
+                                      opacity: 0.6,
+                                      userSelect: 'none',
+                                    }}
+                                  >
+                                    {sourceLine.line}
+                                  </span>
+                                  {sourceLine.text || ' '}
+                                  {sourceLine.line === selectedFinding.line
+                                    ? '  ← finding location'
+                                    : ''}
+                                </div>
+                              ))}
+                            </code>
+                          </pre>
+                        )}
                     </div>
-                  ) : null
-                })()}
-              </div>
-            </section>
-          )}
+                    <div>
+                      <strong>Why it matters</strong>
+                      <p style={{ lineHeight: 1.7 }}>
+                        {getRemediationPlan(selectedFinding).whyItMatters}
+                      </p>
+                    </div>
+                    <div>
+                      <strong>Recommended fix</strong>
+                      <p style={{ lineHeight: 1.7 }}>
+                        {getRemediationPlan(selectedFinding).title}
+                      </p>
+                      <ol style={{ lineHeight: 1.8, paddingLeft: '22px' }}>
+                        {getRemediationPlan(selectedFinding).steps.map((step) => (
+                          <li key={step}>{step}</li>
+                        ))}
+                      </ol>
+                    </div>
+                    <div>
+                      <strong>
+                        {getRemediationPlan(selectedFinding).exampleLabel}
+                      </strong>
+                      <pre
+                        style={{
+                          display: 'block',
+                          boxSizing: 'border-box',
+                          width: '100%',
+                          maxWidth: '100%',
+                          minWidth: 0,
+                          whiteSpace: 'pre-wrap',
+                          overflowWrap: 'anywhere',
+                          wordBreak: 'break-word',
+                          overflowX: 'auto',
+                          padding: '16px',
+                          borderRadius: '10px',
+                          border: '1px solid rgba(148, 163, 184, 0.25)',
+                          background: 'rgba(2, 6, 23, 0.65)',
+                          lineHeight: 1.6,
+                          fontSize: '0.9rem',
+                          textAlign: 'left',
+                          margin: '10px 0',
+                        }}
+                      >
+                        <code>{getRemediationPlan(selectedFinding).example}</code>
+                      </pre>
+                      <p style={{ lineHeight: 1.7, opacity: 0.85 }}>
+                        Example only: review the actual repository code and adapt
+                        this pattern to its language, framework, and intended
+                        behavior before applying it.
+                      </p>
+                    </div>
+                    <div>
+                      <strong>How to verify the fix</strong>
+                      <ul style={{ lineHeight: 1.8, paddingLeft: '22px' }}>
+                        {getRemediationPlan(selectedFinding).verification.map(
+                          (step) => (
+                            <li key={step}>{step}</li>
+                          ),
+                        )}
+                      </ul>
+                    </div>
+                    {(() => {
+                      const guidance = getRemediationGuidance(selectedFinding)
+                      const metadataItems: Array<[string, unknown]> = [
+                        [
+                          'Risk Triage Score',
+                          `${selectedRisk.score}/100 (${selectedRisk.band})`,
+                        ],
+                        [
+                          'OWASP Top 10:2021',
+                          getOwaspBadgeLabel(selectedFinding.owaspCategory),
+                        ],
+                        ['CWE', guidance.cwe],
+                        ['Category', guidance.category],
+                        ['Technology', guidance.technology],
+                      ]
+                      const availableMetadata = metadataItems.filter(
+                        ([, value]) => value !== undefined && value !== null,
+                      )
+                      return availableMetadata.length > 0 ||
+                        guidance.references.length > 0 ? (
+                        <div>
+                          <strong>Additional rule metadata</strong>
+                          {availableMetadata.map(([label, value]) => (
+                            <p key={label}>
+                              {label}:{' '}
+                              {Array.isArray(value)
+                                ? value.join(', ')
+                                : String(value)}
+                            </p>
+                          ))}
+                          {guidance.references.map((reference) => (
+                            <p key={reference}>
+                              <a
+                                href={reference}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                {reference}
+                              </a>
+                            </p>
+                          ))}
+                        </div>
+                      ) : null
+                    })()}
+                  </div>
+                </section>
+              )
+            })()}
         </section>
 
         <section
@@ -1924,13 +2473,25 @@ function App() {
             padding: 'clamp(18px, 3vw, 26px)',
             border: '1px solid rgba(148, 163, 184, 0.22)',
             borderRadius: '18px',
-            background: 'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
+            background:
+              'linear-gradient(145deg, rgba(20, 29, 52, 0.88), rgba(12, 18, 34, 0.92))',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '14px', flexWrap: 'wrap', marginBottom: '18px' }}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '14px',
+              flexWrap: 'wrap',
+              marginBottom: '18px',
+            }}
+          >
             <div>
               <div className="eyebrow">YOUR PREVIOUS ANALYSES</div>
-              <h2 id="history-title" style={{ margin: '6px 0' }}>Scan history</h2>
+              <h2 id="history-title" style={{ margin: '6px 0' }}>
+                Scan history
+              </h2>
               <p style={{ margin: 0, opacity: 0.7, fontSize: '13px' }}>
                 Reopen saved results without scanning the repository again.
               </p>
@@ -1955,7 +2516,11 @@ function App() {
           </div>
 
           {historyError && (
-            <div className="demo-notice error-notice" role="alert" style={{ marginBottom: '14px' }}>
+            <div
+              className="demo-notice error-notice"
+              role="alert"
+              style={{ marginBottom: '14px' }}
+            >
               {historyError}
             </div>
           )}
@@ -1965,7 +2530,9 @@ function App() {
           ) : scanHistory.length === 0 ? (
             <div className="empty-findings">
               <p>No saved scans yet.</p>
-              <span>Complete a repository scan and it will appear here automatically.</span>
+              <span>
+                Complete a repository scan and it will appear here automatically.
+              </span>
             </div>
           ) : (
             <div style={{ display: 'grid', gap: '12px' }}>
@@ -1985,17 +2552,32 @@ function App() {
                   }}
                 >
                   <div style={{ minWidth: 0, flex: '1 1 280px' }}>
-                    <strong style={{ display: 'block', overflowWrap: 'anywhere' }}>
+                    <strong
+                      style={{ display: 'block', overflowWrap: 'anywhere' }}
+                    >
                       {scan.repositoryUrl.replace('https://github.com/', '')}
                     </strong>
                     <p style={{ margin: '6px 0', fontSize: '12px', opacity: 0.68 }}>
                       {new Date(scan.scannedAt).toLocaleString()}
                     </p>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', fontSize: '12px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                        fontSize: '12px',
+                      }}
+                    >
                       <span>{scan.findingCount} finding(s)</span>
-                      <span style={{ color: '#fb7185' }}>High: {scan.severityCounts?.ERROR ?? 0}</span>
-                      <span style={{ color: '#fbbf24' }}>Medium: {scan.severityCounts?.WARNING ?? 0}</span>
-                      <span style={{ color: '#a5b4fc' }}>Info: {scan.severityCounts?.INFO ?? 0}</span>
+                      <span style={{ color: '#fb7185' }}>
+                        High: {scan.severityCounts?.ERROR ?? 0}
+                      </span>
+                      <span style={{ color: '#fbbf24' }}>
+                        Medium: {scan.severityCounts?.WARNING ?? 0}
+                      </span>
+                      <span style={{ color: '#a5b4fc' }}>
+                        Info: {scan.severityCounts?.INFO ?? 0}
+                      </span>
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '9px', flexWrap: 'wrap' }}>
