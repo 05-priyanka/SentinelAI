@@ -81,6 +81,17 @@ type AiExplanation = {
   verificationSteps: string[]
 }
 
+type ScanComparison = {
+  baselineScanId: string
+  baselineScannedAt: string
+  baselineRiskScore: number
+  baselineRiskBand: RiskBand
+  riskDelta: number
+  newFindings: Finding[]
+  fixedFindings: Finding[]
+  unchangedCount: number
+}
+
 const OWASP_TOP_10_ORDER = [
   'A01:2021',
   'A02:2021',
@@ -427,6 +438,7 @@ function App() {
   const [scanError, setScanError] = useState('')
   const [isLoading, setIsLoading] = useState(false)
 
+  const [activeScanId, setActiveScanId] = useState<string | null>(null)
   const [findings, setFindings] = useState<Finding[]>([])
   const [repositoryRisk, setRepositoryRisk] = useState<RepositoryRiskSummary>({
     score: 0,
@@ -437,6 +449,10 @@ function App() {
   const [aiExplanation, setAiExplanation] = useState<AiExplanation | null>(null)
   const [aiLoading, setAiLoading] = useState(false)
   const [aiError, setAiError] = useState('')
+
+  const [scanComparison, setScanComparison] = useState<ScanComparison | null>(null)
+  const [compareLoading, setCompareLoading] = useState(false)
+  const [compareError, setCompareError] = useState('')
 
   const [searchTerm, setSearchTerm] = useState('')
   const [severityFilter, setSeverityFilter] = useState<'All' | Severity>('All')
@@ -567,6 +583,7 @@ function App() {
         }
       })
 
+      setActiveScanId(data.id || scanId)
       setFindings(restoredFindings)
       setRepositoryRisk(getRepositoryRisk(restoredFindings, data.summary?.risk))
       setScannedRepository(data.repositoryUrl || '')
@@ -576,6 +593,8 @@ function App() {
         data.scannedAt ? new Date(data.scannedAt).toLocaleString() : 'Saved scan',
       )
       selectFinding(null)
+      setScanComparison(null)
+      setCompareError('')
       setSearchTerm('')
       setSeverityFilter('All')
       setOwaspFilter('All')
@@ -614,6 +633,12 @@ function App() {
       }
 
       setScanHistory((current) => current.filter((scan) => scan.id !== scanId))
+      if (activeScanId === scanId) {
+        setActiveScanId(null)
+      }
+      if (scanComparison?.baselineScanId === scanId) {
+        setScanComparison(null)
+      }
     } catch (error) {
       setHistoryError(
         error instanceof Error ? error.message : 'Could not delete this scan.',
@@ -634,9 +659,12 @@ function App() {
     setScanMessage('')
     setScanError('')
     setHasScanned(false)
+    setActiveScanId(null)
     setFindings([])
     setRepositoryRisk({ score: 0, band: 'None', basis: 'automated-triage' })
     selectFinding(null)
+    setScanComparison(null)
+    setCompareError('')
     setOwaspFilter('All')
     setScannedRepository('')
 
@@ -683,6 +711,7 @@ function App() {
         }
       })
 
+      setActiveScanId(data.scanId || data.id || null)
       setFindings(actualFindings)
       setRepositoryRisk(getRepositoryRisk(actualFindings, data.summary?.risk))
       setScannedRepository(data.repositoryUrl || repository.trim())
@@ -700,6 +729,79 @@ function App() {
       )
     } finally {
       setIsLoading(false)
+    }
+  }
+
+  const previousScansForRepo = scanHistory.filter(
+    (item) =>
+      item.repositoryUrl.toLowerCase() === scannedRepository.toLowerCase() &&
+      item.id !== activeScanId,
+  )
+
+  async function compareWithPreviousScan() {
+    const baseline = previousScansForRepo[0]
+    if (!baseline) return
+
+    setCompareLoading(true)
+    setCompareError('')
+
+    try {
+      const response = await fetch(
+        `http://localhost:5000/api/scans/${encodeURIComponent(baseline.id)}`,
+      )
+      const data = (await response.json()) as ApiResponse
+
+      if (!response.ok || !Array.isArray(data.findings)) {
+        throw new Error(
+          data.error || 'Could not load previous scan for comparison.',
+        )
+      }
+
+      const baselineFindings: Finding[] = data.findings.map((finding) => {
+        const normalized: Finding = {
+          ruleId: finding.ruleId,
+          file: finding.file,
+          line: finding.line,
+          message: finding.message,
+          severity: normalizeSeverity(finding.severity),
+          metadata: finding.metadata || {},
+          owaspCategory: finding.owaspCategory ?? null,
+          risk: finding.risk,
+          sourceCode: Array.isArray(finding.sourceCode) ? finding.sourceCode : [],
+        }
+        return { ...normalized, risk: getFindingRisk(normalized) }
+      })
+
+      const baselineRisk = getRepositoryRisk(baselineFindings, data.summary?.risk)
+      const fingerprint = (f: Finding) => `${f.ruleId}::${f.file}::${f.line}`
+
+      const baselineMap = new Map(baselineFindings.map((f) => [fingerprint(f), f]))
+      const currentMap = new Map(findings.map((f) => [fingerprint(f), f]))
+
+      const newFindings = findings.filter((f) => !baselineMap.has(fingerprint(f)))
+      const fixedFindings = baselineFindings.filter(
+        (f) => !currentMap.has(fingerprint(f)),
+      )
+      const unchangedCount = findings.filter((f) =>
+        baselineMap.has(fingerprint(f)),
+      ).length
+
+      setScanComparison({
+        baselineScanId: baseline.id,
+        baselineScannedAt: data.scannedAt || baseline.scannedAt,
+        baselineRiskScore: baselineRisk.score,
+        baselineRiskBand: baselineRisk.band,
+        riskDelta: repositoryRisk.score - baselineRisk.score,
+        newFindings,
+        fixedFindings,
+        unchangedCount,
+      })
+    } catch (error) {
+      setCompareError(
+        error instanceof Error ? error.message : 'Scan comparison failed.',
+      )
+    } finally {
+      setCompareLoading(false)
     }
   }
 
@@ -969,7 +1071,7 @@ function App() {
               <h2>${escapeReportText(finding.ruleId)}</h2>
               <p class="finding-description">${escapeReportText(finding.message)}</p>
 
-              <div class="location-card">
+              <div className="location-card">
                 <span class="meta-label">AFFECTED LOCATION</span>
                 <code>${escapeReportText(finding.file)}:${finding.line}</code>
               </div>
@@ -1875,6 +1977,26 @@ function App() {
                 marginTop: '8px',
               }}
             >
+              {hasScanned && previousScansForRepo.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void compareWithPreviousScan()}
+                  disabled={compareLoading}
+                  style={{
+                    padding: '11px 14px',
+                    borderRadius: '10px',
+                    border: '1px solid rgba(56, 189, 248, 0.5)',
+                    background: 'rgba(14, 116, 144, 0.22)',
+                    color: 'inherit',
+                    font: 'inherit',
+                    cursor: compareLoading ? 'wait' : 'pointer',
+                  }}
+                >
+                  {compareLoading
+                    ? 'Comparing...'
+                    : '⇄ Compare with previous scan'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={exportFindingsCsv}
@@ -1911,6 +2033,82 @@ function App() {
               </button>
             </div>
           </div>
+
+          {compareError && (
+            <div
+              className="demo-notice error-notice"
+              role="alert"
+              style={{ marginTop: '14px' }}
+            >
+              {compareError}
+            </div>
+          )}
+
+          {scanComparison && (
+            <div
+              style={{
+                marginTop: '16px',
+                padding: '16px 18px',
+                borderRadius: '14px',
+                border: '1px solid rgba(56, 189, 248, 0.35)',
+                background: 'rgba(15, 23, 42, 0.7)',
+                display: 'grid',
+                gap: '10px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                }}
+              >
+                <strong>
+                  Scan Diff vs{' '}
+                  {new Date(scanComparison.baselineScannedAt).toLocaleString()}
+                </strong>
+                <button
+                  type="button"
+                  onClick={() => setScanComparison(null)}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'inherit',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Dismiss ✕
+                </button>
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '16px',
+                  flexWrap: 'wrap',
+                  fontSize: '13px',
+                }}
+              >
+                <span>
+                  Risk Score: {scanComparison.baselineRiskScore}/100 →{' '}
+                  <strong>{repositoryRisk.score}/100</strong> (
+                  {scanComparison.riskDelta > 0
+                    ? `+${scanComparison.riskDelta}`
+                    : scanComparison.riskDelta}
+                  )
+                </span>
+                <span style={{ color: '#fb7185' }}>
+                  New: {scanComparison.newFindings.length}
+                </span>
+                <span style={{ color: '#34d399' }}>
+                  Fixed: {scanComparison.fixedFindings.length}
+                </span>
+                <span style={{ opacity: 0.8 }}>
+                  Unchanged: {scanComparison.unchangedCount}
+                </span>
+              </div>
+            </div>
+          )}
 
           {hasScanned && findings.length > 0 && (
             <>
