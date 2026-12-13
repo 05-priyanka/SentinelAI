@@ -1,75 +1,34 @@
-# React + TypeScript + Vite
+# SentinelAI — Application Security & Vulnerability Triage Platform
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+SentinelAI is a full-stack static application security analysis (SAST) platform that clones public GitHub repositories into isolated temporary workspaces, executes Semgrep security rules, maps findings to **OWASP Top 10:2021**, computes deterministic **0–100 triage risk scores**, supports **scan-over-scan regression comparisons**, generates grounded AI remediation guidance, persists scan history in **SQLite**, and exports structured **CSV** and **PDF** assessment reports.
 
-Currently, two official plugins are available:
+## Key Features
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **Automated Repository Scanning:** Validates public GitHub repository URLs, performs a shallow clone (`--depth=1`) into an isolated temporary folder, runs Semgrep (`p/security-audit`), extracts bounded source code excerpts around flagged lines, and cleans up temporary directories in a `finally` block.
+- **OWASP Top 10:2021 Classification:** Maps Semgrep metadata and CWE identifiers to OWASP Top 10:2021 categories (`A01:2021`–`A10:2021`) with interactive dashboard cards, category filtering, and finding badges.
+- **Deterministic Risk Scoring (`0–100`):** Calculates per-finding and repository-level triage risk scores from normalized severity and OWASP/CWE context, surfaced as an automated prioritization aid rather than confirmed exploitability.
+- **Scan-over-Scan Diff Comparison:** Compares the active scan against a previous saved scan of the same repository to highlight risk score deltas and new, fixed, or unchanged findings.
+- **Grounded AI Security Assistant:** Explains root cause, security impact, and secure code patches grounded strictly in the Semgrep rule, OWASP/CWE metadata, and flagged source excerpt (with automatic fallback when `GEMINI_API_KEY` is not set).
+- **SQLite Scan History & Reporting:** Stores scan summaries and findings locally in SQLite (`better-sqlite3`) to reopen or delete past scans without re-running Semgrep, plus CSV export and printable PDF reports.
 
-## React Compiler
+## Tech Stack
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+- **Frontend:** React, TypeScript, Vite
+- **Backend:** Node.js, Express, `simple-git`, `better-sqlite3`
+- **Static Analysis & AI:** Semgrep CLI, Gemini REST API (with deterministic AST/rule context fallback)
 
-## Expanding the ESLint configuration
+## Getting Started
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+```bash
+npm install
+npx tsx server/index.ts   # Starts backend API on http://localhost:5000
+npm run dev               # Starts Vite frontend on http://localhost:5173
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+``` 
+## API Endpoints
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
-```
-
-You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
-```
+- `GET /api/health` — Backend and SQLite health check
+- `POST /api/scan` — Clones a public GitHub repo, runs Semgrep, maps OWASP Top 10:2021, calculates risk scores, and persists results
+- `POST /api/explain` — Generates a grounded root-cause explanation and patch for a selected finding
+- `GET /api/scans` & `GET /api/scans/:id` — Lists and retrieves saved scan history entries
+- `DELETE /api/scans/:id` — Deletes a saved scan entry

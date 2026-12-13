@@ -453,6 +453,7 @@ function App() {
   const [scanComparison, setScanComparison] = useState<ScanComparison | null>(null)
   const [compareLoading, setCompareLoading] = useState(false)
   const [compareError, setCompareError] = useState('')
+  const [showDiffDetails, setShowDiffDetails] = useState(true)
 
   const [searchTerm, setSearchTerm] = useState('')
   const [severityFilter, setSeverityFilter] = useState<'All' | Severity>('All')
@@ -595,6 +596,7 @@ function App() {
       selectFinding(null)
       setScanComparison(null)
       setCompareError('')
+      setShowDiffDetails(true)
       setSearchTerm('')
       setSeverityFilter('All')
       setOwaspFilter('All')
@@ -665,6 +667,7 @@ function App() {
     selectFinding(null)
     setScanComparison(null)
     setCompareError('')
+    setShowDiffDetails(true)
     setOwaspFilter('All')
     setScannedRepository('')
 
@@ -786,6 +789,7 @@ function App() {
         baselineMap.has(fingerprint(f)),
       ).length
 
+      setShowDiffDetails(true)
       setScanComparison({
         baselineScanId: baseline.id,
         baselineScannedAt: data.scannedAt || baseline.scannedAt,
@@ -1071,7 +1075,7 @@ function App() {
               <h2>${escapeReportText(finding.ruleId)}</h2>
               <p class="finding-description">${escapeReportText(finding.message)}</p>
 
-              <div className="location-card">
+              <div class="location-card">
                 <span class="meta-label">AFFECTED LOCATION</span>
                 <code>${escapeReportText(finding.file)}:${finding.line}</code>
               </div>
@@ -2068,18 +2072,35 @@ function App() {
                   Scan Diff vs{' '}
                   {new Date(scanComparison.baselineScannedAt).toLocaleString()}
                 </strong>
-                <button
-                  type="button"
-                  onClick={() => setScanComparison(null)}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: 'inherit',
-                    cursor: 'pointer',
-                  }}
-                >
-                  Dismiss ✕
-                </button>
+                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowDiffDetails((prev) => !prev)}
+                    style={{
+                      background: 'rgba(148, 163, 184, 0.12)',
+                      border: '1px solid rgba(148, 163, 184, 0.28)',
+                      borderRadius: '7px',
+                      padding: '4px 9px',
+                      color: 'inherit',
+                      fontSize: '12px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {showDiffDetails ? 'Hide details' : 'Show details'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScanComparison(null)}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: 'inherit',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Dismiss ✕
+                  </button>
+                </div>
               </div>
               <div
                 style={{
@@ -2107,6 +2128,50 @@ function App() {
                   Unchanged: {scanComparison.unchangedCount}
                 </span>
               </div>
+
+              {showDiffDetails && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gap: '8px',
+                    marginTop: '4px',
+                    fontSize: '12px',
+                  }}
+                >
+                  {scanComparison.newFindings.length > 0 && (
+                    <div>
+                      <strong style={{ color: '#fb7185' }}>New findings:</strong>
+                      <ul style={{ margin: '4px 0 0', paddingLeft: '18px' }}>
+                        {scanComparison.newFindings.map((item, idx) => (
+                          <li key={`new-${item.ruleId}-${item.file}-${item.line}-${idx}`}>
+                            <code>{item.ruleId}</code> — {item.file}:{item.line}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {scanComparison.fixedFindings.length > 0 && (
+                    <div>
+                      <strong style={{ color: '#34d399' }}>Fixed findings:</strong>
+                      <ul style={{ margin: '4px 0 0', paddingLeft: '18px' }}>
+                        {scanComparison.fixedFindings.map((item, idx) => (
+                          <li key={`fixed-${item.ruleId}-${item.file}-${item.line}-${idx}`}>
+                            <code>{item.ruleId}</code> — {item.file}:{item.line}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {scanComparison.newFindings.length === 0 &&
+                    scanComparison.fixedFindings.length === 0 && (
+                      <span style={{ opacity: 0.75 }}>
+                        No new or resolved findings compared with this baseline scan.
+                      </span>
+                    )}
+                </div>
+              )}
             </div>
           )}
 
