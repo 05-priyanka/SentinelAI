@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
 
 const app = express()
-const PORT = 5000
+const PORT = Number(process.env.PORT) || 5000
 
 // Keep the database beside this file, regardless of the folder used to start the server.
 const currentFilePath = fileURLToPath(import.meta.url)
@@ -217,13 +217,6 @@ function severityCountsFor(findings: Finding[]) {
 app.use(cors())
 app.use(express.json({ limit: '25kb' }))
 
-app.get('/', (_req, res) => {
-  res.json({
-    message: 'Welcome to SentinelAI Security API!',
-    status: 'running',
-  })
-})
-
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'healthy',
@@ -232,7 +225,6 @@ app.get('/api/health', (_req, res) => {
   })
 })
 
-// Return recent scans without the full findings payload to keep this response small.
 app.get('/api/scans', (_req, res) => {
   try {
     const limitValue = Number.parseInt(String(_req.query.limit ?? '50'), 10)
@@ -266,7 +258,6 @@ app.get('/api/scans', (_req, res) => {
   }
 })
 
-// Return one saved scan, including its findings and source excerpts.
 app.get('/api/scans/:id', (req, res) => {
   try {
     const row = db.prepare(`
@@ -315,7 +306,6 @@ app.get('/api/scans/:id', (req, res) => {
   }
 })
 
-// Delete one saved scan. This does not affect the GitHub repository.
 app.delete('/api/scans/:id', (req, res) => {
   try {
     const result = db.prepare('DELETE FROM scans WHERE id = ?').run(req.params.id)
@@ -500,7 +490,6 @@ function runSemgrep(
         windowsHide: true,
       },
       (error, stdout, stderr) => {
-        // Semgrep can return a non-zero exit code while still returning valid JSON.
         if (stdout && stdout.trim()) {
           resolve(stdout)
           return
@@ -552,6 +541,37 @@ async function getSourceExcerpt(
   }
 }
 
+async function resolveSemgrepExecutable(): Promise<string> {
+  const localAppData = process.env.LOCALAPPDATA || ''
+  const candidates = [
+    process.env.SEMGREP_PATH,
+    'semgrep',
+    path.join(localAppData, 'Python', 'pythoncore-3.14', 'Scripts', 'semgrep.exe'),
+    path.join(localAppData, 'Python', 'pythoncore-3.14-64', 'Scripts', 'semgrep.exe'),
+  ].filter((candidate): candidate is string => Boolean(candidate))
+
+  for (const candidate of candidates) {
+    if (candidate === 'semgrep') {
+      const foundOnPath = await new Promise<boolean>((resolve) => {
+        execFile('which', ['semgrep'], { windowsHide: true }, (error) => {
+          resolve(!error)
+        })
+      })
+      if (foundOnPath) return 'semgrep'
+      continue
+    }
+
+    try {
+      await fs.access(candidate)
+      return candidate
+    } catch {
+      // Try the next candidate.
+    }
+  }
+
+  return ''
+}
+
 app.post('/api/scan', async (req, res) => {
   const repositoryUrl = req.body?.repositoryUrl
 
@@ -596,24 +616,7 @@ app.post('/api/scan', async (req, res) => {
 
   const tempDirectory = path.join(os.tmpdir(), `sentinel-${randomUUID()}`)
   const repositoryDirectory = path.join(tempDirectory, 'repository')
-
-  const localAppData = process.env.LOCALAPPDATA || ''
-  const semgrepCandidates = [
-    process.env.SEMGREP_PATH,
-    path.join(localAppData, 'Python', 'pythoncore-3.14', 'Scripts', 'semgrep.exe'),
-    path.join(localAppData, 'Python', 'pythoncore-3.14-64', 'Scripts', 'semgrep.exe'),
-  ].filter((candidate): candidate is string => Boolean(candidate))
-
-  let semgrepPath = ''
-  for (const candidate of semgrepCandidates) {
-    try {
-      await fs.access(candidate)
-      semgrepPath = candidate
-      break
-    } catch {
-      // Try the next known installation location.
-    }
-  }
+  const semgrepPath = await resolveSemgrepExecutable()
 
   try {
     await fs.mkdir(repositoryDirectory, { recursive: true })
@@ -733,6 +736,16 @@ app.post('/api/scan', async (req, res) => {
       console.error('Temporary-folder cleanup failed:', error)
     })
   }
+})
+
+// Serve compiled frontend in production so one service hosts both UI and API.
+const distDirectory = path.resolve(currentDirectory, '../dist')
+app.use(express.static(distDirectory))
+app.get('/{*splat}', (req, res, next) => {
+  if (req.path.startsWith('/api')) {
+    return next()
+  }
+  return res.sendFile(path.join(distDirectory, 'index.html'))
 })
 
 const server = app.listen(PORT, () => {

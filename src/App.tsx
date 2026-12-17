@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import './App.css'
 
+const API_BASE = import.meta.env.VITE_API_URL || ''
+
 type Severity = 'Critical' | 'High' | 'Medium' | 'Low' | 'Info'
 
 type OwaspCategory = {
@@ -484,7 +486,7 @@ function App() {
     setAiExplanation(null)
 
     try {
-      const response = await fetch('http://localhost:5000/api/explain', {
+      const response = await fetch(`${API_BASE}/api/explain`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -522,7 +524,7 @@ function App() {
     setHistoryError('')
 
     try {
-      const response = await fetch('http://localhost:5000/api/scans')
+      const response = await fetch(`${API_BASE}/api/scans`)
       const data = (await response.json()) as {
         scans?: ScanHistoryItem[]
         error?: string
@@ -554,7 +556,7 @@ function App() {
 
     try {
       const response = await fetch(
-        `http://localhost:5000/api/scans/${encodeURIComponent(scanId)}`,
+        `${API_BASE}/api/scans/${encodeURIComponent(scanId)}`,
       )
       const data = (await response.json()) as ApiResponse
 
@@ -623,7 +625,7 @@ function App() {
 
     try {
       const response = await fetch(
-        `http://localhost:5000/api/scans/${encodeURIComponent(scanId)}`,
+        `${API_BASE}/api/scans/${encodeURIComponent(scanId)}`,
         {
           method: 'DELETE',
         },
@@ -672,7 +674,7 @@ function App() {
     setScannedRepository('')
 
     try {
-      const response = await fetch('http://localhost:5000/api/scan', {
+      const response = await fetch(`${API_BASE}/api/scan`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -728,7 +730,7 @@ function App() {
       setScanMessage(data.message || 'The security scan completed successfully.')
     } catch {
       setScanError(
-        'Could not connect to the backend. Make sure it is running at http://localhost:5000 and that Semgrep can scan the repository.',
+        'Could not connect to the SentinelAI backend. Please check that the server is running and Semgrep is available.',
       )
     } finally {
       setIsLoading(false)
@@ -750,7 +752,7 @@ function App() {
 
     try {
       const response = await fetch(
-        `http://localhost:5000/api/scans/${encodeURIComponent(baseline.id)}`,
+        `${API_BASE}/api/scans/${encodeURIComponent(baseline.id)}`,
       )
       const data = (await response.json()) as ApiResponse
 
