@@ -32,3 +32,5 @@ npm run dev               # Starts Vite frontend on http://localhost:5173
 - `POST /api/explain` — Generates a grounded root-cause explanation and patch for a selected finding
 - `GET /api/scans` & `GET /api/scans/:id` — Lists and retrieves saved scan history entries
 - `DELETE /api/scans/:id` — Deletes a saved scan entry
+---
+**Built by Priyanka S** | [Live Demo](https://sentinelai-1q92.onrender.com) | [GitHub](https://github.com/05-priyanka)
