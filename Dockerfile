@@ -24,4 +24,4 @@ RUN npm run build
 ENV NODE_ENV=production
 EXPOSE 5000
 
-CMD ["npx", "tsx", "server/index.ts"]
+CMD ["./node_modules/.bin/tsx", "server/index.ts"]
